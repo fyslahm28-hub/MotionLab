@@ -3,15 +3,17 @@ package com.example.motionlab.firebase
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.credentials.CredentialManager
-import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
-import com.google.firebase.auth.auth
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Granular Google authentication scopes supported by MOTIONLAB AI.
@@ -70,21 +72,25 @@ data class GoogleAuthSessionState(
 /**
  * Centralized, reusable one-time Google Authentication session manager for MOTIONLAB AI.
  *
- * Rules enforced:
- * - Never blocks app startup or Home screen; opens shared sign-in ONLY when a Google-dependent
- *   feature explicitly calls [requestAuthIfNeeded].
- * - Maintains a single shared Firebase/Google session reused by every Google-dependent feature.
- * - Supports incremental scope consent without repeating full Google Sign-In.
- * - Completely separate from API-key authentication (SecureKeyVault / Gemini App Check).
- * - Never persists or logs raw OAuth ID tokens, access tokens, or refresh tokens.
+ * Uses a durable SupervisorJob coroutine scope so Google Sign-In never gets cancelled mid-flight
+ * if the auth modal recomposes or unmounts when Firebase AuthStateListener fires.
  */
 class SharedGoogleAuthManager(
-  appContext: Context,
-  private val firebaseAuth: FirebaseAuth? = runCatching { Firebase.auth }.getOrNull()
+  private val appContext: Context,
+  private val providedFirebaseAuth: FirebaseAuth? = null
 ) {
 
   private val scopePrefs: SharedPreferences =
     appContext.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+  private val authScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+  // Atomic slot prevents duplicate or dropped onAuthorized invocations when AuthStateListener
+  // and signInWithCredential().await() complete in either order.
+  private val activePendingCallback = AtomicReference<GoogleAuthRequest?>(null)
+
+  private val firebaseAuth: FirebaseAuth?
+    get() = providedFirebaseAuth ?: ensureFirebaseAuth(appContext)
 
   private val _session = MutableStateFlow(buildSessionFromUser(firebaseAuth?.currentUser))
   val session: StateFlow<GoogleAuthSessionState> = _session.asStateFlow()
@@ -93,12 +99,26 @@ class SharedGoogleAuthManager(
     syncFromFirebaseUser(auth.currentUser)
   }
 
+  private var listenerAttached = false
+
   init {
-    firebaseAuth?.addAuthStateListener(authListener)
+    attachAuthListenerIfNeeded()
+  }
+
+  private fun attachAuthListenerIfNeeded() {
+    if (listenerAttached) return
+    firebaseAuth?.let { auth ->
+      auth.addAuthStateListener(authListener)
+      listenerAttached = true
+    }
   }
 
   fun dispose() {
-    firebaseAuth?.removeAuthStateListener(authListener)
+    if (listenerAttached) {
+      firebaseAuth?.removeAuthStateListener(authListener)
+      listenerAttached = false
+    }
+    authScope.cancel()
   }
 
   fun isSignedIn(): Boolean = _session.value.isConnected && !_session.value.uid.isNullOrBlank()
@@ -107,11 +127,29 @@ class SharedGoogleAuthManager(
     isSignedIn() && scope in _session.value.grantedScopes
 
   /**
+   * Silent startup reconnect for returning Google users (never shows a modal or error).
+   */
+  fun attemptSilentReconnect(context: Context) {
+    attachAuthListenerIfNeeded()
+    val currentUser = firebaseAuth?.currentUser
+    if (currentUser != null) {
+      syncFromFirebaseUser(currentUser)
+      return
+    }
+    val cm = CredentialManager.create(context)
+    attemptAutoSignIn(
+      context = context,
+      credentialManager = cm,
+      onAuthSuccess = {
+        syncFromFirebaseUser(firebaseAuth?.currentUser)
+      },
+      onUnauthenticated = { /* Stay in local mode silently */ },
+      scope = authScope
+    )
+  }
+
+  /**
    * Central gate for every Google-dependent feature.
-   *
-   * 1. Already signed in & scope granted -> executes [onAuthorized] immediately (no prompt).
-   * 2. Already signed in, needs additional scope -> opens incremental permission prompt ONLY.
-   * 3. Not signed in -> opens the shared Google Sign-In sheet and resumes [onAuthorized] after success.
    */
   fun requestAuthIfNeeded(
     featureName: String,
@@ -120,37 +158,48 @@ class SharedGoogleAuthManager(
     onCancelled: () -> Unit = {},
     onAuthorized: () -> Unit
   ) {
+    attachAuthListenerIfNeeded()
+    // Re-check live Firebase Auth user in case session restored cleanly
+    val liveUser = firebaseAuth?.currentUser
+    if (liveUser != null && !_session.value.isConnected) {
+      syncFromFirebaseUser(liveUser)
+    }
+
     val current = _session.value
     if (current.isConnected && requiredScope in current.grantedScopes) {
       onAuthorized()
       return
     }
     val incrementalOnly = current.isConnected && requiredScope !in current.grantedScopes
+    val req = GoogleAuthRequest(
+      featureName = featureName,
+      reason = reason,
+      requiredScope = requiredScope,
+      isIncrementalScopeOnly = incrementalOnly,
+      onAuthorized = onAuthorized,
+      onCancelled = onCancelled
+    )
+    activePendingCallback.set(req)
     _session.update {
       it.copy(
         authError = null,
-        pendingRequest = GoogleAuthRequest(
-          featureName = featureName,
-          reason = reason,
-          requiredScope = requiredScope,
-          isIncrementalScopeOnly = incrementalOnly,
-          onAuthorized = onAuthorized,
-          onCancelled = onCancelled
-        )
+        pendingRequest = req
       )
     }
   }
 
   /**
    * Launches the real Google Sign-In flow via Jetpack Credential Manager (GetSignInWithGoogleOption)
-   * and bridges into Firebase Auth. On success, fulfills the pending feature callback automatically.
+   * on this manager's durable [authScope] so recomposition or modal dismissal never cancels it.
    */
   fun signInWithGoogle(
     context: Context,
     credentialManager: CredentialManager,
-    scope: CoroutineScope
+    @Suppress("UNUSED_PARAMETER") callerScope: CoroutineScope? = null
   ) {
-    val pending = _session.value.pendingRequest
+    attachAuthListenerIfNeeded()
+    val pending = _session.value.pendingRequest ?: activePendingCallback.get()
+    if (pending != null) activePendingCallback.set(pending)
     _session.update { it.copy(isSigningIn = true, authError = null) }
 
     onGoogleSignInClicked(
@@ -158,33 +207,40 @@ class SharedGoogleAuthManager(
       credentialManager = credentialManager,
       onAuthSuccess = {
         val user = firebaseAuth?.currentUser
-        val granted = buildSet {
-          add(GoogleOAuthScope.PROFILE_EMAIL)
-          add(GoogleOAuthScope.CLOUD_SYNC)
-          if (pending != null) add(pending.requiredScope)
-        }
-        if (user != null) {
-          persistGrantedScopes(user.uid, loadGrantedScopes(user.uid) + granted)
-        }
-        val mergedScopes = if (user != null) loadGrantedScopes(user.uid) else granted
-        _session.update {
-          buildSessionFromUser(user).copy(
-            grantedScopes = mergedScopes,
-            isSigningIn = false,
-            authError = null,
-            pendingRequest = null
-          )
-        }
-        pending?.onAuthorized?.invoke()
+        completeSignInWithUser(user)
       },
       onAuthError = { msg ->
         _session.update { it.copy(isSigningIn = false, authError = msg) }
       },
-      scope = scope,
-      onAuthCancelled = {
-        _session.update { it.copy(isSigningIn = false) }
+      scope = authScope,
+      onAuthCancelled = { diagnosticHint ->
+        _session.update { it.copy(isSigningIn = false, authError = diagnosticHint) }
       }
     )
+  }
+
+  private fun completeSignInWithUser(user: FirebaseUser?) {
+    val pending = activePendingCallback.getAndSet(null) ?: _session.value.pendingRequest
+    val granted = buildSet {
+      add(GoogleOAuthScope.PROFILE_EMAIL)
+      add(GoogleOAuthScope.CLOUD_SYNC)
+      if (pending != null) add(pending.requiredScope)
+    }
+    if (user != null) {
+      persistGrantedScopes(user.uid, loadGrantedScopes(user.uid) + granted)
+    }
+    val mergedScopes = if (user != null) loadGrantedScopes(user.uid) else granted
+    _session.update {
+      buildSessionFromUser(user).copy(
+        grantedScopes = mergedScopes,
+        isSigningIn = false,
+        authError = null,
+        pendingRequest = null
+      )
+    }
+    if (user != null) {
+      pending?.onAuthorized?.invoke()
+    }
   }
 
   /**
@@ -193,7 +249,7 @@ class SharedGoogleAuthManager(
    */
   fun approveIncrementalScope() {
     val current = _session.value
-    val pending = current.pendingRequest ?: return
+    val pending = activePendingCallback.getAndSet(null) ?: current.pendingRequest ?: return
     val uid = current.uid ?: return
     val updatedScopes = current.grantedScopes + pending.requiredScope
     persistGrantedScopes(uid, updatedScopes)
@@ -212,7 +268,7 @@ class SharedGoogleAuthManager(
    * to the previous screen with all unrelated features fully usable.
    */
   fun cancelPendingRequest() {
-    val pending = _session.value.pendingRequest
+    val pending = activePendingCallback.getAndSet(null) ?: _session.value.pendingRequest
     _session.update {
       it.copy(
         isSigningIn = false,
@@ -225,18 +281,19 @@ class SharedGoogleAuthManager(
 
   /**
    * Disconnects the shared Google account from Settings, clearing Credential Manager state
-   * and signing out of Firebase Auth cleanly while keeping the app usable in local mode.
+   * and signing out of Firebase Auth cleanly while keeping the app and all local API keys intact.
    */
   fun disconnectGoogleAccount(
     credentialManager: CredentialManager,
-    scope: CoroutineScope,
+    @Suppress("UNUSED_PARAMETER") callerScope: CoroutineScope? = null,
     onBeforeDisconnect: () -> Unit = {},
     onDisconnected: () -> Unit = {}
   ) {
     val uidToClear = _session.value.uid
+    activePendingCallback.set(null)
     signOutFromMotionLab(
       credentialManager = credentialManager,
-      scope = scope,
+      scope = authScope,
       onBeforeSignOut = {
         onBeforeDisconnect()
         if (!uidToClear.isNullOrBlank()) {
@@ -260,6 +317,7 @@ class SharedGoogleAuthManager(
     scopes: Set<GoogleOAuthScope> = emptySet()
   ) {
     if (uid.isNullOrBlank()) {
+      activePendingCallback.set(null)
       _session.value = GoogleAuthSessionState(isConnected = false)
     } else {
       val resolved = scopes.ifEmpty { setOf(GoogleOAuthScope.PROFILE_EMAIL, GoogleOAuthScope.CLOUD_SYNC) }
@@ -276,22 +334,29 @@ class SharedGoogleAuthManager(
   }
 
   private fun syncFromFirebaseUser(user: FirebaseUser?) {
-    val pending = _session.value.pendingRequest
     if (user == null) {
       _session.update {
         GoogleAuthSessionState(
           isConnected = false,
+          isSigningIn = it.isSigningIn,
+          authError = it.authError,
           pendingRequest = it.pendingRequest
         )
       }
     } else {
-      val base = buildSessionFromUser(user)
-      _session.update {
-        base.copy(
-          isSigningIn = false,
-          authError = null,
-          pendingRequest = if (pending != null && !pending.isIncrementalScopeOnly) null else pending
-        )
+      val pending = _session.value.pendingRequest
+      if (pending != null && !pending.isIncrementalScopeOnly) {
+        // Fulfill pending sign-in cleanly if AuthStateListener fired before await() resumed
+        completeSignInWithUser(user)
+      } else {
+        val base = buildSessionFromUser(user)
+        _session.update {
+          base.copy(
+            isSigningIn = false,
+            authError = null,
+            pendingRequest = pending
+          )
+        }
       }
     }
   }
@@ -319,11 +384,11 @@ class SharedGoogleAuthManager(
   }
 
   private fun persistGrantedScopes(uid: String, scopes: Set<GoogleOAuthScope>) {
-    scopePrefs.edit().putStringSet("scopes_$uid", scopes.map { it.name }.toSet()).apply()
+    scopePrefs.edit().putStringSet("scopes_$uid", scopes.map { it.name }.toSet()).commit()
   }
 
   private fun clearGrantedScopes(uid: String) {
-    scopePrefs.edit().remove("scopes_$uid").apply()
+    scopePrefs.edit().remove("scopes_$uid").commit()
   }
 
   companion object {

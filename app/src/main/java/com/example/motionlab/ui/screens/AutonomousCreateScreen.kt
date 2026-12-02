@@ -34,6 +34,9 @@ fun AutonomousCreateScreen(
 ) {
   val job by viewModel.productionJob.collectAsState()
   val isPaused by viewModel.isProductionPaused.collectAsState()
+  val aiProviders by viewModel.aiProviders.collectAsState()
+  val globalDefaultId by viewModel.globalDefaultProviderId.collectAsState()
+  val activeProviderLabel = remember(aiProviders, globalDefaultId) { viewModel.activeAiProviderLabel() }
 
   var prompt by remember { mutableStateOf("") }
   var language by remember { mutableStateOf("Bengali") }
@@ -57,7 +60,7 @@ fun AutonomousCreateScreen(
         title = {
           Column {
             Text("Autonomous AI Director", color = MotionLabTextMain, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-            Text("Powered by Gemini (${com.example.motionlab.service.GeminiAiService.MODEL_NAME}) + Android TTS", color = MotionLabAccent, fontSize = 10.sp)
+            Text("Active AI: $activeProviderLabel", color = MotionLabAccent, fontSize = 10.sp)
           }
         },
         navigationIcon = {
@@ -139,6 +142,19 @@ fun AutonomousCreateScreen(
               }
             }
 
+            if (aiProviders.isNotEmpty()) {
+              Text("AI Engine (Any Connected Provider)", color = MotionLabTextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+              Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                aiProviders.filter { it.enabled }.forEach { prov ->
+                  FilterChip(
+                    selected = prov.id == globalDefaultId,
+                    onClick = { if (!isRunning) viewModel.selectGlobalAiProvider(prov.id) },
+                    label = { Text(prov.name.substringBefore(" ("), fontSize = 11.sp) }
+                  )
+                }
+              }
+            }
+
             if (!isRunning) {
               Button(
                 onClick = {
@@ -163,7 +179,7 @@ fun AutonomousCreateScreen(
               ) {
                 Icon(Icons.Filled.AutoAwesome, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Direct Autonomous Video with Gemini", fontWeight = FontWeight.Bold)
+                Text("Direct Autonomous Video", fontWeight = FontWeight.Bold)
               }
             } else {
               Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {

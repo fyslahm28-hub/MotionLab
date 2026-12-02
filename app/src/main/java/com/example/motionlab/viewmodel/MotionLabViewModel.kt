@@ -73,8 +73,30 @@ class MotionLabViewModel(
   val qualityInspector: QualityInspectorService,
   val exportRenderer: ExportRenderService,
   val licenseService: LicenseService,
-  val googleAuthManager: SharedGoogleAuthManager
+  val googleAuthManager: SharedGoogleAuthManager,
+  val unifiedAi: UnifiedAiService? = null,
+  val providerRegistry: ActiveAiProviderRegistry? = null
 ) : ViewModel() {
+
+  val aiProviders: StateFlow<List<ExternalAiProvider>> =
+    providerRegistry?.providers ?: MutableStateFlow(emptyList())
+
+  val globalDefaultProviderId: StateFlow<String> =
+    providerRegistry?.globalDefaultProviderId ?: MutableStateFlow(ActiveAiProviderRegistry.BUILT_IN_GEMINI_ID)
+
+  fun activeAiProviderLabel(): String =
+    unifiedAi?.activeProviderInfo()?.second ?: "Gemini (${GeminiAiService.MODEL_NAME})"
+
+  fun selectGlobalAiProvider(providerId: String) {
+    val reg = providerRegistry ?: return
+    val target = reg.providers.value.firstOrNull { it.id == providerId } ?: return
+    if (!reg.isProviderReady(target)) {
+      showSnackbar("Configure API key & discover models for ${target.name} in Third-Party System -> Providers first.")
+      return
+    }
+    reg.setGlobalDefaultProvider(target.id)
+    showSnackbar("Switched active AI provider to ${target.name.substringBefore(" (")} (${target.activeModel})")
+  }
 
   private val projectEngine = ProjectEngine(MotionLabProject.createEmpty())
 
@@ -1020,11 +1042,19 @@ class MotionLabViewModel(
     viewModelScope.launch {
       _isAiAssistantBusy.value = true
       try {
-        val plan = geminiAi.interpretEditorCommand(
-          project = _activeProject.value,
-          selectedClipId = _selectedClipId.value,
-          userPrompt = prompt
-        )
+        val plan = if (unifiedAi != null) {
+          unifiedAi.interpretEditorCommand(
+            project = _activeProject.value,
+            selectedClipId = _selectedClipId.value,
+            userPrompt = prompt
+          )
+        } else {
+          geminiAi.interpretEditorCommand(
+            project = _activeProject.value,
+            selectedClipId = _selectedClipId.value,
+            userPrompt = prompt
+          )
+        }
         val applied = mutableListOf<String>()
         plan.applyFilter?.let { f ->
           applyEngineEdit { applyFilter(null, f) }
@@ -1148,6 +1178,80 @@ class MotionLabViewModel(
 
   fun loadCodeBridgeSample(framework: CodeFramework) {
     _codeBridgeState.value = _codeBridgeState.value.copy(framework = framework)
+  }
+
+  /**
+   * Uses the active global AI provider (FreeModel, OpenAI, Groq, Anthropic, OpenRouter, Gemini, etc.)
+   * to write complete sandbox-safe Remotion / MoviePy / MotionLab DSL video code from a prompt,
+   * and optionally compiles it straight into an editable video timeline.
+   */
+  fun generateVideoCodeWithAi(prompt: String, autoCompile: Boolean = true) {
+    if (!licenseService.hasPermission(_licenseState.value, FeaturePermission.AI_CODE_BRIDGE)) {
+      showSnackbar("AI Code Bridge permission is disabled for your account.")
+      return
+    }
+    val clean = prompt.trim()
+    if (clean.length < 3) {
+      showSnackbar("Describe the video you want to build with code.")
+      return
+    }
+    val cur = _codeBridgeState.value
+    viewModelScope.launch {
+      _codeBridgeState.value = cur.copy(isCompiling = true, isCompiled = false, repairProposal = null)
+      val genRes = codeBridge.generateCodeFromPrompt(clean, cur.framework)
+      if (genRes.isFailure) {
+        val err = genRes.exceptionOrNull()?.localizedMessage ?: "Code generation failed."
+        _codeBridgeState.value = _codeBridgeState.value.copy(
+          isCompiling = false,
+          validation = CodeValidationResult(
+            isValid = false,
+            securityCheckPassed = true,
+            detectedFramework = cur.framework,
+            detectedDurationSec = 0,
+            detectedFps = 30,
+            detectedTracks = emptyList(),
+            error = err
+          )
+        )
+        showSnackbar(err)
+        return@launch
+      }
+      val generatedCode = genRes.getOrThrow()
+      _codeBridgeState.value = _codeBridgeState.value.copy(rawCode = generatedCode)
+      if (!autoCompile) {
+        _codeBridgeState.value = _codeBridgeState.value.copy(isCompiling = false)
+        showSnackbar("Generated ${cur.framework.displayName} code via ${activeAiProviderLabel()}")
+        return@launch
+      }
+      val compileRes = codeBridge.compileCodeToEditableProject(generatedCode, cur.framework)
+      if (compileRes.isSuccess) {
+        val (validation, proj) = compileRes.getOrThrow()
+        _codeBridgeState.value = _codeBridgeState.value.copy(
+          isCompiling = false,
+          isCompiled = true,
+          validation = validation,
+          compiledProject = proj
+        )
+        loadProjectIntoEditor(proj, navigate = false)
+        saveActiveProjectToCloud(forceCreate = true)
+        showSnackbar("Generated & compiled '${proj.title}' via ${activeAiProviderLabel()}!")
+      } else {
+        val validation = codeBridge.validateCodeStatic(generatedCode, cur.framework)
+        val err = compileRes.exceptionOrNull()?.localizedMessage ?: "Compilation failed."
+        _codeBridgeState.value = _codeBridgeState.value.copy(
+          isCompiling = false,
+          isCompiled = false,
+          validation = validation.copy(isValid = false, error = err)
+        )
+        showSnackbar("Code generated, but compile needed review: $err")
+      }
+    }
+  }
+
+  fun sendCodeToBridgeAndCompile(code: String) {
+    updateCodeBridgeInput(code)
+    navigateTo(ScreenDestination.AI_CODE_BRIDGE)
+    compileCodeBridgeComposition()
   }
 
   fun compileCodeBridgeComposition() {

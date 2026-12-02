@@ -41,25 +41,27 @@ class DeveloperViewModel(
   val codeBridge: CodeBridgeService,
   val qualityInspector: QualityInspectorService,
   val audioPlayer: AudioPlaybackEngine,
-  val googleAuthManager: SharedGoogleAuthManager
+  val googleAuthManager: SharedGoogleAuthManager,
+  val providerRegistry: ActiveAiProviderRegistry = ActiveAiProviderRegistry(appContext, keyVault)
 ) : ViewModel() {
 
   // ------------------------------------------------------------------
   // Core Developer Workspace State
   // ------------------------------------------------------------------
-  private val _aiProviders = MutableStateFlow(defaultAiProviders())
+  private val _aiProviders = MutableStateFlow(providerRegistry.providers.value)
   val aiProviders: StateFlow<List<ExternalAiProvider>> = _aiProviders.asStateFlow()
+  val globalDefaultProviderId: StateFlow<String> = providerRegistry.globalDefaultProviderId
 
-  private val _voiceProviders = MutableStateFlow(defaultVoiceProviders())
+  private val _voiceProviders = MutableStateFlow(providerRegistry.loadVoiceProviders(defaultVoiceProviders()))
   val voiceProviders: StateFlow<List<VoiceProviderConfig>> = _voiceProviders.asStateFlow()
 
-  private val _externalAgents = MutableStateFlow<List<ExternalConnectedAgent>>(emptyList())
+  private val _externalAgents = MutableStateFlow(providerRegistry.loadSavedExternalAgents())
   val externalAgents: StateFlow<List<ExternalConnectedAgent>> = _externalAgents.asStateFlow()
 
-  private val _internalAgents = MutableStateFlow(defaultInternalAgents())
+  private val _internalAgents = MutableStateFlow(loadInitialInternalAgents())
   val internalAgents: StateFlow<List<InternalAgentConfig>> = _internalAgents.asStateFlow()
 
-  private val _mcpServers = MutableStateFlow<List<McpServerConfig>>(emptyList())
+  private val _mcpServers = MutableStateFlow(providerRegistry.loadMcpServers())
   val mcpServers: StateFlow<List<McpServerConfig>> = _mcpServers.asStateFlow()
 
   private val _chatMessages = MutableStateFlow<List<AgentChatMessage>>(emptyList())
@@ -81,7 +83,7 @@ class DeveloperViewModel(
   val vaultEntries: StateFlow<List<VaultKeyMetadata>> = _vaultEntries.asStateFlow()
 
   // Cost protection: always require confirmation before billable 3P API calls unless user disables
-  private val _requireBillableConfirmation = MutableStateFlow(true)
+  private val _requireBillableConfirmation = MutableStateFlow(providerRegistry.loadRequireBillableConfirmation())
   val requireBillableConfirmation: StateFlow<Boolean> = _requireBillableConfirmation.asStateFlow()
 
   // Active Chat / Claude / Voice / Orchestrator / Code Tools UI state
@@ -169,18 +171,44 @@ class DeveloperViewModel(
         }
         .collect { snap ->
           if (snap.aiProviders.isNotEmpty()) {
-            _aiProviders.value = mergeDefaults(defaultAiProviders(), snap.aiProviders) { it.id }
+            val mergedAi = mergePreservingLocal(_aiProviders.value, snap.aiProviders) { it.id }
+              .map { p ->
+                val hasKey = p.isBuiltIn || p.authMethod == AuthMethod.NONE || keyVault.hasKey(p.vaultKeyId)
+                val status = when {
+                  p.isBuiltIn -> ConnectionStatus.CONNECTED
+                  !p.enabled -> ConnectionStatus.DISABLED
+                  !hasKey -> ConnectionStatus.NOT_CONFIGURED
+                  p.connectionStatus == ConnectionStatus.NOT_CONFIGURED -> ConnectionStatus.UNTESTED
+                  else -> p.connectionStatus
+                }
+                p.copy(connectionStatus = status)
+              }
+            setAiProviders(mergedAi)
           }
           if (snap.voiceProviders.isNotEmpty()) {
-            _voiceProviders.value = mergeDefaults(defaultVoiceProviders(), snap.voiceProviders) { it.id }
+            val mergedVoice = mergePreservingLocal(_voiceProviders.value, snap.voiceProviders) { it.id }
+              .map { v ->
+                val hasKey = v.type == VoiceProviderType.ANDROID_LOCAL_TTS || v.authMethod == AuthMethod.NONE || keyVault.hasKey(v.vaultKeyId)
+                val status = when {
+                  v.type == VoiceProviderType.ANDROID_LOCAL_TTS -> ConnectionStatus.CONNECTED
+                  !v.enabled -> ConnectionStatus.DISABLED
+                  !hasKey -> ConnectionStatus.NOT_CONFIGURED
+                  v.connectionStatus == ConnectionStatus.NOT_CONFIGURED -> ConnectionStatus.UNTESTED
+                  else -> v.connectionStatus
+                }
+                v.copy(connectionStatus = status)
+              }
+            setVoiceProviders(mergedVoice)
           }
           if (snap.externalAgents.isNotEmpty()) {
-            _externalAgents.value = snap.externalAgents
+            setExternalAgents(mergePreservingLocal(_externalAgents.value, snap.externalAgents) { it.id })
           }
           if (snap.internalAgents.isNotEmpty()) {
-            _internalAgents.value = mergeDefaults(defaultInternalAgents(), snap.internalAgents) { it.id }
+            setInternalAgents(mergePreservingLocal(_internalAgents.value, snap.internalAgents) { it.id })
           }
-          _mcpServers.value = snap.mcpServers
+          if (snap.mcpServers.isNotEmpty()) {
+            setMcpServers(mergePreservingLocal(_mcpServers.value, snap.mcpServers) { it.id })
+          }
           _chatMessages.value = snap.chatMessages
           _voiceHistory.value = snap.voiceGenerations
           refreshVaultEntries()
@@ -188,11 +216,50 @@ class DeveloperViewModel(
     }
   }
 
-  private fun <T> mergeDefaults(defaults: List<T>, remote: List<T>, idOf: (T) -> String): List<T> {
+  private fun setAiProviders(updated: List<ExternalAiProvider>) {
+    _aiProviders.value = updated
+    providerRegistry.updateProviders(updated)
+  }
+
+  private fun setVoiceProviders(updated: List<VoiceProviderConfig>) {
+    _voiceProviders.value = updated
+    providerRegistry.saveVoiceProviders(updated)
+  }
+
+  private fun setMcpServers(updated: List<McpServerConfig>) {
+    _mcpServers.value = updated
+    providerRegistry.saveMcpServers(updated)
+  }
+
+  private fun setExternalAgents(updated: List<ExternalConnectedAgent>) {
+    _externalAgents.value = updated
+    providerRegistry.saveExternalAgents(updated)
+  }
+
+  private fun setInternalAgents(updated: List<InternalAgentConfig>) {
+    _internalAgents.value = updated
+    providerRegistry.saveInternalAgentOverrides(updated)
+  }
+
+  private fun loadInitialInternalAgents(): List<InternalAgentConfig> {
+    val overrides = providerRegistry.loadInternalAgentOverrides()
+    val defaults = defaultInternalAgents()
+    if (overrides.isEmpty()) return defaults
+    return defaults.map { agent ->
+      val ov = overrides[agent.id]
+      if (ov != null && ov.first.isNotBlank()) {
+        agent.copy(providerId = ov.first, modelId = ov.second)
+      } else {
+        agent
+      }
+    }
+  }
+
+  private fun <T> mergePreservingLocal(local: List<T>, remote: List<T>, idOf: (T) -> String): List<T> {
     val remoteMap = remote.associateBy(idOf)
-    val merged = defaults.map { d -> remoteMap[idOf(d)] ?: d }.toMutableList()
-    val defaultIds = defaults.map(idOf).toSet()
-    remote.filter { idOf(it) !in defaultIds }.forEach { merged.add(it) }
+    val merged = local.map { item -> remoteMap[idOf(item)] ?: item }.toMutableList()
+    val localIds = local.map(idOf).toSet()
+    remote.filter { idOf(it) !in localIds }.forEach { merged.add(it) }
     return merged
   }
 
@@ -211,6 +278,7 @@ class DeveloperViewModel(
 
   fun setRequireBillableConfirmation(enabled: Boolean) {
     _requireBillableConfirmation.value = enabled
+    providerRegistry.saveRequireBillableConfirmation(enabled)
   }
 
   fun refreshVaultEntries() {
@@ -234,17 +302,17 @@ class DeveloperViewModel(
     refreshVaultEntries()
     if (ok) {
       // Update matching provider connection status from NOT_CONFIGURED -> UNTESTED
-      _aiProviders.value = _aiProviders.value.map {
+      setAiProviders(_aiProviders.value.map {
         if (it.vaultKeyId == vaultKeyId && it.connectionStatus == ConnectionStatus.NOT_CONFIGURED) {
           it.copy(connectionStatus = ConnectionStatus.UNTESTED)
         } else it
-      }
-      _voiceProviders.value = _voiceProviders.value.map {
+      })
+      setVoiceProviders(_voiceProviders.value.map {
         if (it.vaultKeyId == vaultKeyId && it.connectionStatus == ConnectionStatus.NOT_CONFIGURED) {
           it.copy(connectionStatus = ConnectionStatus.UNTESTED)
         } else it
-      }
-      showBanner("Encrypted API key saved locally in Android Keystore for $label")
+      })
+      showBanner("Saved API key permanently for $label (stays until you delete it).")
     } else {
       showBanner("Failed to encrypt key in Android Keystore.")
     }
@@ -253,13 +321,13 @@ class DeveloperViewModel(
   fun deleteVaultApiKey(vaultKeyId: String) {
     keyVault.deleteKey(vaultKeyId)
     refreshVaultEntries()
-    _aiProviders.value = _aiProviders.value.map {
+    setAiProviders(_aiProviders.value.map {
       if (it.vaultKeyId == vaultKeyId) it.copy(connectionStatus = ConnectionStatus.NOT_CONFIGURED) else it
-    }
-    _voiceProviders.value = _voiceProviders.value.map {
+    })
+    setVoiceProviders(_voiceProviders.value.map {
       if (it.vaultKeyId == vaultKeyId) it.copy(connectionStatus = ConnectionStatus.NOT_CONFIGURED, canUseVoiceCloning = false) else it
-    }
-    showBanner("Removed encrypted key from device vault.")
+    })
+    showBanner("Deleted API key permanently from device vault.")
   }
 
   // ------------------------------------------------------------------
@@ -283,7 +351,8 @@ class DeveloperViewModel(
       connectionStatus = finalStatus,
       updatedAt = System.currentTimeMillis()
     )
-    _aiProviders.value = (_aiProviders.value.filterNot { it.id == saved.id } + saved)
+    setAiProviders(_aiProviders.value.filterNot { it.id == saved.id } + saved)
+    ensureExternalAgentForProvider(saved)
     viewModelScope.launch {
       devRepo.saveAiProvider(saved)
       showBanner("Saved AI provider '${saved.name}'")
@@ -298,7 +367,7 @@ class DeveloperViewModel(
     }
     keyVault.deleteKey(target.vaultKeyId)
     refreshVaultEntries()
-    _aiProviders.value = _aiProviders.value.filterNot { it.id == providerId }
+    setAiProviders(_aiProviders.value.filterNot { it.id == providerId })
     viewModelScope.launch {
       devRepo.deleteDevItem(providerId)
       showBanner("Deleted provider '${target.name}'")
@@ -331,11 +400,95 @@ class DeveloperViewModel(
     if (clean.isBlank()) return
     val target = _aiProviders.value.firstOrNull { it.id == providerId } ?: return
     val updated = target.copy(selectedModel = clean, updatedAt = System.currentTimeMillis())
-    _aiProviders.value = _aiProviders.value.map { if (it.id == updated.id) updated else it }
+    setAiProviders(_aiProviders.value.map { if (it.id == updated.id) updated else it })
+    // Keep linked internal & external agents synchronized with newly selected model
+    setInternalAgents(_internalAgents.value.map { a ->
+      if (a.providerId == providerId) a.copy(modelId = clean, updatedAt = System.currentTimeMillis()) else a
+    })
+    setExternalAgents(_externalAgents.value.map { a ->
+      if (a.providerId == providerId) a.copy(modelId = clean) else a
+    })
     viewModelScope.launch {
       devRepo.saveAiProvider(updated)
       showBanner("Selected model '$clean' for ${target.name}")
     }
+  }
+
+  /**
+   * Sets ANY configured provider as the single global AI engine across the entire app:
+   * - Autonomous Video Creation, AI Code Bridge (code-to-video), Editor AI Assistant
+   * - All 7 Internal Agents (Production, Research, Script, Developer, Audio, Subtitle, Quality)
+   * - Ensures a ready-to-chat External Agent exists in Third-Party System -> Agents
+   */
+  fun setGlobalDefaultProvider(providerId: String, applyToAllAgents: Boolean = true) {
+    val target = _aiProviders.value.firstOrNull { it.id == providerId } ?: return
+    if (!target.enabled) {
+      showBanner("Enable ${target.name} first before setting it as default.")
+      return
+    }
+    if (!target.isBuiltIn && target.authMethod != AuthMethod.NONE && !keyVault.hasKey(target.vaultKeyId)) {
+      showBanner("Add an API key for ${target.name} first, then tap Test & Discover.")
+      return
+    }
+    if (!target.isBuiltIn && target.activeModel.isBlank()) {
+      showBanner("Discover or register a model for ${target.name} first (tap Test & Discover).")
+      return
+    }
+    providerRegistry.setGlobalDefaultProvider(target.id)
+    val model = providerRegistry.resolveSafeModelId(target)
+    if (applyToAllAgents) {
+      val updatedInternal = _internalAgents.value.map { agent ->
+        agent.copy(
+          providerId = target.id,
+          modelId = model,
+          updatedAt = System.currentTimeMillis()
+        )
+      }
+      setInternalAgents(updatedInternal)
+      viewModelScope.launch {
+        updatedInternal.forEach { devRepo.saveInternalAgent(it) }
+      }
+    }
+    ensureExternalAgentForProvider(target)
+    val label = if (model.isNotBlank()) "${target.name} ($model)" else target.name
+    showBanner("$label is now active across ALL agents, video creation, code bridge & editor!")
+  }
+
+  fun openOrCreateAgentForProvider(providerId: String) {
+    val target = _aiProviders.value.firstOrNull { it.id == providerId } ?: return
+    val agent = ensureExternalAgentForProvider(target, forceCreate = true) ?: return
+    _activeExternalAgentId.value = agent.id
+  }
+
+  private fun ensureExternalAgentForProvider(
+    provider: ExternalAiProvider,
+    forceCreate: Boolean = false
+  ): ExternalConnectedAgent? {
+    val ready = forceCreate || provider.isBuiltIn ||
+      (provider.enabled && (provider.authMethod == AuthMethod.NONE || keyVault.hasKey(provider.vaultKeyId)))
+    if (!ready) return null
+    val existing = _externalAgents.value.firstOrNull { it.providerId == provider.id }
+    val model = providerRegistry.resolveSafeModelId(provider)
+    if (existing != null) {
+      if (existing.modelId.isBlank() && model.isNotBlank()) {
+        val synced = existing.copy(modelId = model)
+        setExternalAgents(_externalAgents.value.map { if (it.id == synced.id) synced else it })
+        return synced
+      }
+      return existing
+    }
+    val created = ExternalConnectedAgent(
+      id = "ext_agent_${provider.id}",
+      name = "${provider.name.substringBefore(" (")} Agent",
+      subtitle = "${provider.protocol.displayName} • Auto-linked Assistant",
+      providerId = provider.id,
+      modelId = model,
+      systemPrompt = "You are a MOTIONLAB AI studio assistant. Help with video scripts, Remotion/MoviePy code for video creation, editing plans, subtitles, and debugging.",
+      enabled = true
+    )
+    setExternalAgents(_externalAgents.value + created)
+    viewModelScope.launch { devRepo.saveExternalAgent(created) }
+    return created
   }
 
   fun testAiProviderConnection(providerId: String) {
@@ -420,9 +573,23 @@ class DeveloperViewModel(
         usageInfo = res.usageNote.ifBlank { target.usageInfo },
         updatedAt = System.currentTimeMillis()
       )
-      _aiProviders.value = _aiProviders.value.map { if (it.id == updated.id) updated else it }
+      setAiProviders(_aiProviders.value.map { if (it.id == updated.id) updated else it })
       devRepo.saveAiProvider(updated)
-      showBanner(finalMessage)
+
+      if (finalSuccess) {
+        ensureExternalAgentForProvider(updated, forceCreate = true)
+        // Auto-activate verified external provider across all agents & app features if currently on built-in default
+        if (!updated.isBuiltIn && resolvedModel.isNotBlank() &&
+          providerRegistry.globalDefaultProviderId.value == ActiveAiProviderRegistry.BUILT_IN_GEMINI_ID
+        ) {
+          setGlobalDefaultProvider(updated.id, applyToAllAgents = true)
+          showBanner("Connected ${updated.name} ($resolvedModel) & enabled across all agents, video & code tools!")
+        } else {
+          showBanner(finalMessage)
+        }
+      } else {
+        showBanner(finalMessage)
+      }
     }
   }
 
@@ -468,8 +635,9 @@ class DeveloperViewModel(
         lastError = if (chatRes.success) "" else (chatRes.error ?: "Chat test failed"),
         updatedAt = System.currentTimeMillis()
       )
-      _aiProviders.value = _aiProviders.value.map { if (it.id == updated.id) updated else it }
+      setAiProviders(_aiProviders.value.map { if (it.id == updated.id) updated else it })
       devRepo.saveAiProvider(updated)
+      if (chatRes.success) ensureExternalAgentForProvider(updated, forceCreate = true)
       showBanner(msg)
     }
   }
@@ -482,7 +650,7 @@ class DeveloperViewModel(
   }
 
   fun upsertExternalAgent(agent: ExternalConnectedAgent) {
-    _externalAgents.value = (_externalAgents.value.filterNot { it.id == agent.id } + agent)
+    setExternalAgents(_externalAgents.value.filterNot { it.id == agent.id } + agent)
     viewModelScope.launch {
       devRepo.saveExternalAgent(agent)
       showBanner("Saved external agent '${agent.name}'")
@@ -495,7 +663,7 @@ class DeveloperViewModel(
   }
 
   fun deleteExternalAgent(agentId: String) {
-    _externalAgents.value = _externalAgents.value.filterNot { it.id == agentId }
+    setExternalAgents(_externalAgents.value.filterNot { it.id == agentId })
     if (_activeExternalAgentId.value == agentId) _activeExternalAgentId.value = null
     viewModelScope.launch {
       devRepo.deleteDevItem(agentId)
@@ -651,7 +819,7 @@ class DeveloperViewModel(
       else -> ConnectionStatus.NOT_CONFIGURED
     }
     val saved = config.copy(vaultKeyId = vaultId, connectionStatus = status, updatedAt = System.currentTimeMillis())
-    _voiceProviders.value = (_voiceProviders.value.filterNot { it.id == saved.id } + saved)
+    setVoiceProviders(_voiceProviders.value.filterNot { it.id == saved.id } + saved)
     viewModelScope.launch {
       devRepo.saveVoiceProvider(saved)
       showBanner("Saved voice provider '${saved.name}'")
@@ -666,7 +834,7 @@ class DeveloperViewModel(
     }
     keyVault.deleteKey(target.vaultKeyId)
     refreshVaultEntries()
-    _voiceProviders.value = _voiceProviders.value.filterNot { it.id == providerId }
+    setVoiceProviders(_voiceProviders.value.filterNot { it.id == providerId })
     viewModelScope.launch {
       devRepo.deleteDevItem(providerId)
       showBanner("Deleted voice provider '${target.name}'")
@@ -700,7 +868,7 @@ class DeveloperViewModel(
         lastError = if (res.success) "" else res.message,
         updatedAt = System.currentTimeMillis()
       )
-      _voiceProviders.value = _voiceProviders.value.map { if (it.id == updated.id) updated else it }
+      setVoiceProviders(_voiceProviders.value.map { if (it.id == updated.id) updated else it })
       devRepo.saveVoiceProvider(updated)
       showBanner(res.message)
     }
@@ -791,7 +959,7 @@ class DeveloperViewModel(
           discoveredVoices = listOf(entry) + target.discoveredVoices,
           selectedVoiceId = entry.voiceId
         )
-        _voiceProviders.value = _voiceProviders.value.map { if (it.id == updated.id) updated else it }
+        setVoiceProviders(_voiceProviders.value.map { if (it.id == updated.id) updated else it })
         devRepo.saveVoiceProvider(updated)
         showBanner("Cloned voice '${entry.name}' added to ${target.name}!")
       } else {
@@ -827,7 +995,7 @@ class DeveloperViewModel(
   // ------------------------------------------------------------------
   fun upsertInternalAgent(agent: InternalAgentConfig) {
     val updated = agent.copy(updatedAt = System.currentTimeMillis())
-    _internalAgents.value = (_internalAgents.value.filterNot { it.id == updated.id } + updated)
+    setInternalAgents(_internalAgents.value.filterNot { it.id == updated.id } + updated)
     viewModelScope.launch {
       devRepo.saveInternalAgent(updated)
       showBanner("Saved internal agent '${updated.name}'")
@@ -846,7 +1014,7 @@ class DeveloperViewModel(
   }
 
   fun deleteInternalAgent(agentId: String) {
-    _internalAgents.value = _internalAgents.value.filterNot { it.id == agentId }
+    setInternalAgents(_internalAgents.value.filterNot { it.id == agentId })
     viewModelScope.launch {
       devRepo.deleteDevItem(agentId)
       showBanner("Deleted internal agent.")
@@ -859,18 +1027,16 @@ class DeveloperViewModel(
       showBanner("${agent.name} is disabled. Enable it to test.")
       return
     }
-    val provider = _aiProviders.value.firstOrNull { it.id == agent.providerId && it.enabled }
-      ?: _aiProviders.value.firstOrNull { it.protocol == LlmProtocol.FIREBASE_GEMINI && it.enabled }
-    if (provider == null) {
-      showBanner("No enabled AI provider assigned to ${agent.name}.")
-      return
-    }
+    val (provider, resolvedModel) = providerRegistry.resolveEffectiveProvider(
+      preferredProviderId = agent.providerId,
+      preferredModelId = agent.modelId
+    )
     viewModelScope.launch {
       _isBusy.value = true
       _busyLabel.value = "Testing ${agent.name} via ${provider.name}..."
       val res = llmClient.sendChatCompletion(
         provider = provider,
-        modelId = agent.modelId,
+        modelId = resolvedModel,
         systemPrompt = agent.systemInstructions,
         messages = listOf("user" to samplePrompt.ifBlank { "Briefly describe how you assist inside MOTIONLAB AI." }),
         maxTokens = 300
@@ -959,7 +1125,7 @@ class DeveloperViewModel(
       refreshVaultEntries()
     }
     val saved = server.copy(vaultKeyId = vaultId, updatedAt = System.currentTimeMillis())
-    _mcpServers.value = (_mcpServers.value.filterNot { it.id == saved.id } + saved)
+    setMcpServers(_mcpServers.value.filterNot { it.id == saved.id } + saved)
     viewModelScope.launch {
       devRepo.saveMcpServer(saved)
       showBanner("Saved MCP server '${saved.name}'")
@@ -970,7 +1136,7 @@ class DeveloperViewModel(
     val target = _mcpServers.value.firstOrNull { it.id == serverId } ?: return
     keyVault.deleteKey(target.vaultKeyId)
     refreshVaultEntries()
-    _mcpServers.value = _mcpServers.value.filterNot { it.id == serverId }
+    setMcpServers(_mcpServers.value.filterNot { it.id == serverId })
     viewModelScope.launch {
       devRepo.deleteDevItem(serverId)
       showBanner("Removed MCP server '${target.name}'")
@@ -1008,7 +1174,7 @@ class DeveloperViewModel(
         lastError = if (res.success) "" else res.message,
         updatedAt = System.currentTimeMillis()
       )
-      _mcpServers.value = _mcpServers.value.map { if (it.id == updated.id) updated else it }
+      setMcpServers(_mcpServers.value.map { if (it.id == updated.id) updated else it })
       devRepo.saveMcpServer(updated)
       showBanner(res.message)
     }

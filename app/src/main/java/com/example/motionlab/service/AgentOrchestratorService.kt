@@ -95,16 +95,17 @@ class AgentOrchestratorService(
       logs.add("[Production Agent] Accepted brief: '${brief.prompt.take(70)}' (${brief.language}, ${brief.durationSeconds}s)")
       emitState(OrchestratorPhase.PLANNING, 0.12f, "Production Agent planning workflow...")
 
-      // 1. Research Agent (using its own assigned provider/model)
+      // 1. Research Agent (using its own assigned provider/model or active fallback)
       var researchNotes = ""
       if (researchAgent != null && researchAgent.enabled) {
         val researchProvider = resolveProviderForAgent(researchAgent, providers)
-        logs.add("[Research Agent] Using ${researchProvider.name} (${researchAgent.modelId.ifBlank { researchProvider.activeModel }})")
+        val researchModel = resolveModelForProvider(researchProvider, researchAgent.modelId)
+        logs.add("[Research Agent] Using ${researchProvider.name} ($researchModel)")
         emitState(OrchestratorPhase.RESEARCHING, 0.25f, "Research Agent gathering key angles & hooks...")
 
         val res = llmClient.sendChatCompletion(
           provider = researchProvider,
-          modelId = researchAgent.modelId,
+          modelId = researchModel,
           systemPrompt = researchAgent.systemInstructions,
           messages = listOf(
             "user" to "Provide 4 concise bullet points (hook, key facts, visual motif, call-to-action) for a ${brief.durationSeconds}s ${brief.style} video in ${brief.language} about: ${brief.prompt}"
@@ -133,7 +134,8 @@ class AgentOrchestratorService(
       // 2. Script Agent (structured JSON scenes using Script Agent's assigned provider)
       verifyAgentPermission(scriptAgent, ToolPermission.READ_PROJECT).getOrThrow()
       val scriptProvider = resolveProviderForAgent(scriptAgent!!, providers)
-      logs.add("[Script Agent] Generating structured scenes via ${scriptProvider.name} (${scriptAgent.modelId.ifBlank { scriptProvider.activeModel }})")
+      val scriptModel = resolveModelForProvider(scriptProvider, scriptAgent.modelId)
+      logs.add("[Script Agent] Generating structured scenes via ${scriptProvider.name} ($scriptModel)")
       emitState(OrchestratorPhase.SCRIPTING, 0.45f, "Script Agent drafting storyboard & narration...", research = researchNotes)
 
       val scriptPrompt = """
@@ -161,7 +163,7 @@ class AgentOrchestratorService(
 
       val scriptRes = llmClient.sendChatCompletion(
         provider = scriptProvider,
-        modelId = scriptAgent.modelId,
+        modelId = scriptModel,
         systemPrompt = scriptAgent.systemInstructions,
         messages = listOf("user" to scriptPrompt),
         maxTokens = 1400
@@ -499,8 +501,22 @@ class AgentOrchestratorService(
     providers: List<ExternalAiProvider>
   ): ExternalAiProvider {
     return providers.firstOrNull { it.id == agent.providerId && it.enabled }
+      ?: providers.firstOrNull { !it.isBuiltIn && it.enabled && it.connectionStatus == ConnectionStatus.CONNECTED && it.activeModel.isNotBlank() }
       ?: providers.firstOrNull { it.protocol == LlmProtocol.FIREBASE_GEMINI && it.enabled }
+      ?: providers.firstOrNull { it.enabled }
       ?: throw IllegalStateException("No enabled AI provider found for ${agent.name}.")
+  }
+
+  private fun resolveModelForProvider(
+    provider: ExternalAiProvider,
+    requestedModel: String
+  ): String {
+    if (provider.protocol == LlmProtocol.FIREBASE_GEMINI) return GeminiAiService.MODEL_NAME
+    val req = requestedModel.trim()
+    val staleGemini = req.startsWith("gemini-", ignoreCase = true) &&
+      req !in provider.discoveredModels &&
+      req !in provider.manualModels
+    return if (req.isNotBlank() && !staleGemini) req else provider.activeModel
   }
 
   fun parseScenesFromJsonText(raw: String, fallbackTopic: String): Pair<String, List<GeneratedScenePlan>> {

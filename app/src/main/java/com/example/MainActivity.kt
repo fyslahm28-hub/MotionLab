@@ -66,9 +66,11 @@ private data class SharedMotionLabServices(
   val audioPlayer: AudioPlaybackEngine,
   val quality: QualityInspectorService,
   val renderer: RealMp4Renderer,
-  val codeBridge: CodeBridgeService,
   val keyVault: SecureKeyVault,
+  val providerRegistry: ActiveAiProviderRegistry,
   val llmClient: ExternalLlmClient,
+  val unifiedAi: UnifiedAiService,
+  val codeBridge: CodeBridgeService,
   val voiceClient: ExternalVoiceClient,
   val mcpClient: McpClient,
   val orchestrator: AgentOrchestratorService
@@ -95,9 +97,11 @@ fun MotionLabRootApp() {
     val audioPlayer = AudioPlaybackEngine()
     val quality = QualityInspectorService()
     val renderer = RealMp4Renderer(appContext)
-    val codeBridge = CodeBridgeService(gemini)
     val keyVault = SecureKeyVault(appContext)
+    val providerRegistry = ActiveAiProviderRegistry(appContext, keyVault)
     val llmClient = ExternalLlmClient(keyVault = keyVault, geminiAi = gemini)
+    val unifiedAi = UnifiedAiService(geminiAi = gemini, llmClient = llmClient, providerRegistry = providerRegistry)
+    val codeBridge = CodeBridgeService(gemini, unifiedAi)
     val voiceClient = ExternalVoiceClient(appContext = appContext, keyVault = keyVault, localTtsEngine = tts)
     val mcpClient = McpClient(keyVault = keyVault)
     val orchestrator = AgentOrchestratorService(llmClient = llmClient, voiceClient = voiceClient, qualityInspector = quality)
@@ -110,9 +114,11 @@ fun MotionLabRootApp() {
       audioPlayer = audioPlayer,
       quality = quality,
       renderer = renderer,
-      codeBridge = codeBridge,
       keyVault = keyVault,
+      providerRegistry = providerRegistry,
       llmClient = llmClient,
+      unifiedAi = unifiedAi,
+      codeBridge = codeBridge,
       voiceClient = voiceClient,
       mcpClient = mcpClient,
       orchestrator = orchestrator
@@ -133,13 +139,15 @@ fun MotionLabRootApp() {
           geminiAi = services.gemini,
           ttsEngine = services.tts,
           audioPlayer = services.audioPlayer,
-          productionAgent = AiProductionAgentService(services.gemini, services.tts, services.quality),
+          productionAgent = AiProductionAgentService(services.gemini, services.tts, services.quality, services.unifiedAi),
           audioSrtService = AudioSrtService(services.tts, services.gemini),
           codeBridge = services.codeBridge,
           qualityInspector = services.quality,
           exportRenderer = ExportRenderService(services.renderer),
           licenseService = LicenseService(),
-          googleAuthManager = services.googleAuthManager
+          googleAuthManager = services.googleAuthManager,
+          unifiedAi = services.unifiedAi,
+          providerRegistry = services.providerRegistry
         )
       }
     }
@@ -161,7 +169,8 @@ fun MotionLabRootApp() {
           codeBridge = services.codeBridge,
           qualityInspector = services.quality,
           audioPlayer = services.audioPlayer,
-          googleAuthManager = services.googleAuthManager
+          googleAuthManager = services.googleAuthManager,
+          providerRegistry = services.providerRegistry
         )
       }
     }
@@ -173,6 +182,11 @@ fun MotionLabRootApp() {
   val devBanner by devViewModel.statusBanner.collectAsState()
   val firestoreError by viewModel.firestoreError.collectAsState()
   val snackbarHostState = remember { SnackbarHostState() }
+
+  // Silently restore returning Google sessions without showing any login screen at startup
+  LaunchedEffect(Unit) {
+    services.googleAuthManager.attemptSilentReconnect(context)
+  }
 
   // Automatically start/stop Firestore sync whenever the shared Google session connects/disconnects
   LaunchedEffect(googleAuthSession.uid) {
@@ -265,7 +279,6 @@ fun MotionLabRootApp() {
               onDisconnectGoogle = {
                 services.googleAuthManager.disconnectGoogleAccount(
                   credentialManager = credentialManager,
-                  scope = scope,
                   onBeforeDisconnect = {
                     viewModel.onGoogleSessionDisconnected()
                     devViewModel.onGoogleSessionDisconnected()

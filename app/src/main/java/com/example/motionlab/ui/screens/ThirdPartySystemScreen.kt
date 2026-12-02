@@ -500,7 +500,10 @@ private fun ExternalAgentChatView(
                 }
                 Text(msg.content, color = if (msg.isError) MotionLabError else MotionLabTextMain, fontSize = 13.sp, lineHeight = 18.sp)
                 if (!isUser && !msg.isError) {
-                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                  Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                  ) {
                     Text(
                       text = "Use as Subtitles",
                       color = MotionLabAccent,
@@ -509,12 +512,23 @@ private fun ExternalAgentChatView(
                       modifier = Modifier.clickable { viewModel.transferAgentOutputAsSubtitles(msg.content, agent.name) }
                     )
                     Text(
+                      text = "Build Video from Code",
+                      color = MotionLabGold,
+                      fontSize = 11.sp,
+                      fontWeight = FontWeight.SemiBold,
+                      modifier = Modifier.clickable {
+                        val code = devViewModel.extractFirstCodeBlock(msg.content)
+                        devViewModel.selectExternalAgent(null)
+                        viewModel.sendCodeToBridgeAndCompile(code)
+                      }
+                    )
+                    Text(
                       text = "Send to Code",
                       color = MotionLabTextSecondary,
                       fontSize = 11.sp,
                       modifier = Modifier.clickable {
                         viewModel.updateCodeBridgeInput(devViewModel.extractFirstCodeBlock(msg.content))
-                        devViewModel.showBanner("Sent agent code to Code Editor.")
+                        devViewModel.showBanner("Sent agent code to Code Bridge.")
                       }
                     )
                   }
@@ -539,9 +553,12 @@ private fun ExternalAgentChatView(
 @Composable
 private fun ThirdPartyProvidersTab(devViewModel: DeveloperViewModel) {
   val providers by devViewModel.aiProviders.collectAsState()
+  val vaultEntries by devViewModel.vaultEntries.collectAsState()
+  val globalDefaultId by devViewModel.globalDefaultProviderId.collectAsState()
   val isBusy by devViewModel.isBusy.collectAsState()
   var showAddProvider by remember { mutableStateOf(false) }
   var editTarget by remember { mutableStateOf<ExternalAiProvider?>(null) }
+  var deleteProviderTarget by remember { mutableStateOf<ExternalAiProvider?>(null) }
   var manualModelTarget by remember { mutableStateOf<ExternalAiProvider?>(null) }
   var manualModelInput by remember { mutableStateOf("") }
 
@@ -563,17 +580,38 @@ private fun ThirdPartyProvidersTab(devViewModel: DeveloperViewModel) {
     }
 
     items(providers, key = { it.id }) { p ->
+      val isGlobalDefault = p.id == globalDefaultId
       Surface(
         shape = RoundedCornerShape(14.dp),
         color = MotionLabSurface,
         modifier = Modifier
           .fillMaxWidth()
-          .border(1.dp, MotionLabBorder, RoundedCornerShape(14.dp))
+          .border(
+            1.dp,
+            if (isGlobalDefault) MotionLabAccent else MotionLabBorder,
+            RoundedCornerShape(14.dp)
+          )
       ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
           Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.weight(1f)) {
-              Text(p.name, color = MotionLabTextMain, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+              Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(p.name, color = MotionLabTextMain, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                if (isGlobalDefault) {
+                  Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MotionLabAccent.copy(alpha = 0.2f)
+                  ) {
+                    Text(
+                      text = "ACTIVE EVERYWHERE",
+                      color = MotionLabAccent,
+                      fontSize = 9.sp,
+                      fontWeight = FontWeight.Bold,
+                      modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                  }
+                }
+              }
               Text("${p.protocol.displayName} • ${p.connectionStatus.label}", color = if (p.connectionStatus == ConnectionStatus.CONNECTED) MotionLabAccent else MotionLabTextSecondary, fontSize = 11.sp)
             }
             Switch(
@@ -584,6 +622,15 @@ private fun ThirdPartyProvidersTab(devViewModel: DeveloperViewModel) {
           }
 
           Text("Endpoint: ${p.baseUrl}", color = MotionLabTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+          if (!p.isBuiltIn && p.authMethod != AuthMethod.NONE) {
+            val keySaved = remember(vaultEntries, p.vaultKeyId) { devViewModel.hasStoredKey(p.vaultKeyId) }
+            val keyMask = remember(vaultEntries, p.vaultKeyId) { devViewModel.getKeyMask(p.vaultKeyId) }
+            Text(
+              text = if (keySaved) "API Key Saved Permanently ($keyMask)" else "API Key not set — tap Edit (pencil) to save permanently",
+              color = if (keySaved) MotionLabAccent else MotionLabWarning,
+              fontSize = 11.sp
+            )
+          }
           Text(
             text = if (p.allModels.isEmpty()) "Models (0): Tap Test & Discover to fetch from /v1/models"
             else "Models (${p.allModels.size}) • Active: ${p.activeModel}",
@@ -606,6 +653,38 @@ private fun ThirdPartyProvidersTab(devViewModel: DeveloperViewModel) {
           }
           if (p.lastError.isNotBlank()) {
             Text(p.lastError, color = MotionLabError, fontSize = 11.sp)
+          }
+
+          Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(
+              onClick = { devViewModel.setGlobalDefaultProvider(p.id, applyToAllAgents = true) },
+              enabled = !isBusy && p.enabled && !isGlobalDefault,
+              modifier = Modifier.weight(1f).height(36.dp).testTag("use_everywhere_${p.id}"),
+              shape = RoundedCornerShape(10.dp),
+              contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+              colors = ButtonDefaults.buttonColors(
+                containerColor = if (isGlobalDefault) MotionLabElevated else MotionLabPrimary
+              )
+            ) {
+              Text(
+                text = if (isGlobalDefault) "Active Everywhere" else "Use Everywhere",
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+              )
+            }
+            OutlinedButton(
+              onClick = { devViewModel.openOrCreateAgentForProvider(p.id) },
+              enabled = !isBusy && p.enabled,
+              modifier = Modifier.weight(0.9f).height(36.dp).testTag("open_agent_${p.id}"),
+              shape = RoundedCornerShape(10.dp),
+              contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+              border = androidx.compose.foundation.BorderStroke(1.dp, MotionLabAccent.copy(alpha = 0.6f))
+            ) {
+              Icon(Icons.Filled.SmartToy, contentDescription = null, tint = MotionLabAccent, modifier = Modifier.size(13.dp))
+              Spacer(modifier = Modifier.width(4.dp))
+              Text("Open Agent", color = MotionLabAccent, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            }
           }
 
           Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
@@ -636,7 +715,7 @@ private fun ThirdPartyProvidersTab(devViewModel: DeveloperViewModel) {
               Icon(Icons.Filled.Edit, contentDescription = "Edit Provider", tint = MotionLabTextSecondary, modifier = Modifier.size(18.dp))
             }
             if (!p.isBuiltIn) {
-              IconButton(onClick = { devViewModel.deleteAiProvider(p.id) }) {
+              IconButton(onClick = { deleteProviderTarget = p }) {
                 Icon(Icons.Filled.DeleteOutline, contentDescription = "Delete Provider", tint = MotionLabError, modifier = Modifier.size(18.dp))
               }
             }
@@ -750,6 +829,33 @@ private fun ThirdPartyProvidersTab(devViewModel: DeveloperViewModel) {
       },
       dismissButton = {
         TextButton(onClick = { manualModelTarget = null }) { Text("Cancel", color = MotionLabTextSecondary) }
+      }
+    )
+  }
+
+  deleteProviderTarget?.let { target ->
+    AlertDialog(
+      onDismissRequest = { deleteProviderTarget = null },
+      containerColor = MotionLabSurface,
+      title = { Text("Delete ${target.name}?", color = MotionLabTextMain, fontWeight = FontWeight.Bold) },
+      text = {
+        Text(
+          text = "Deleting '${target.name}' will also delete its permanently saved API key from your device.",
+          color = MotionLabTextSecondary,
+          fontSize = 12.sp
+        )
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            devViewModel.deleteAiProvider(target.id)
+            deleteProviderTarget = null
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = MotionLabError)
+        ) { Text("Delete") }
+      },
+      dismissButton = {
+        TextButton(onClick = { deleteProviderTarget = null }) { Text("Cancel", color = MotionLabTextSecondary) }
       }
     )
   }

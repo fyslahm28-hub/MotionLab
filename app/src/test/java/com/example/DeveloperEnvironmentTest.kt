@@ -390,7 +390,7 @@ class DeveloperEnvironmentTest {
   fun testSharedGoogleAuthOneTimeReuseIncrementalScopeAndIndependence() {
     val authMgr = com.example.motionlab.firebase.SharedGoogleAuthManager(
       appContext = context,
-      firebaseAuth = null
+      providedFirebaseAuth = null
     )
 
     // 1. Startup never forces Google login
@@ -617,5 +617,163 @@ class DeveloperEnvironmentTest {
     assertFalse("Error message must redact secret key", unauthorizedResult.message.contains(fakeFmKey))
 
     keyVault.deleteKey(provider.vaultKeyId)
+  }
+
+  @Test
+  fun testUniversalGlobalProviderPowersAgentsVideoAndCodeBridge() = runBlocking {
+    val registry = ActiveAiProviderRegistry(context, keyVault)
+    val fakeKey = "fm_universal_test_key_9999"
+    assertTrue(keyVault.storeKey("vault_ai_prov_freemodel", fakeKey, "FreeModel"))
+
+    // Configure FreeModel with a discovered model & mark connected
+    val updatedProviders = registry.providers.value.map { p ->
+      if (p.id == "prov_freemodel") {
+        p.copy(
+          discoveredModels = listOf("qwen-2.5-72b-instruct"),
+          selectedModel = "qwen-2.5-72b-instruct",
+          connectionStatus = ConnectionStatus.CONNECTED
+        )
+      } else p
+    }
+    registry.updateProviders(updatedProviders)
+
+    var hitEndpoints = mutableListOf<String>()
+    val jsonMediaType = okhttp3.MediaType.Companion.run { "application/json; charset=utf-8".toMediaType() }
+    val mockHttp = okhttp3.OkHttpClient.Builder()
+      .addInterceptor { chain ->
+        val req = chain.request()
+        hitEndpoints.add(req.url.toString())
+        val buffer = okio.Buffer()
+        req.body?.writeTo(buffer)
+        val promptStr = buffer.readUtf8()
+        val replyContent = when {
+          promptStr.contains("projectTitle") && promptStr.contains("suggestedFilter") ->
+            """{"projectTitle":"Code Launch","summary":"Demo","musicMood":"Upbeat","suggestedFilter":"CINEMATIC","scenes":[{"sceneNumber":1,"title":"Intro","visualDescription":"Logo","voiceoverScript":"Welcome to MOTIONLAB AI","durationSec":5,"cameraMovement":"Slow Zoom","mood":"Epic","visualTheme":"CYBERPUNK","headlineText":"MOTIONLAB AI"}]}"""
+          promptStr.contains("Write a complete") ->
+            """import { Composition, Sequence } from 'remotion'; export const Demo = () => (<Composition id="Demo" durationInFrames={300} fps={30}><Sequence from={0} durationInFrames={300}><h1>Hello Video</h1></Sequence></Composition>);"""
+          else ->
+            """{"title":"Demo Video","durationSec":10,"fps":30,"aspectRatio":"RATIO_16_9","headlineText":"Hello Video","notes":"Mapped cleanly","scenes":[{"sceneNumber":1,"title":"Intro","visualDescription":"Title","voiceoverScript":"Hello","durationSec":10,"cameraMovement":"Zoom","mood":"Modern","visualTheme":"CYBERPUNK","headlineText":"Hello Video"}]}"""
+        }
+        val envelope = JSONObject().apply {
+          put("id", "chatcmpl-universal")
+          put("choices", org.json.JSONArray().put(JSONObject().apply {
+            put("index", 0)
+            put("message", JSONObject().apply {
+              put("role", "assistant")
+              put("content", replyContent)
+            })
+          }))
+        }
+        okhttp3.Response.Builder()
+          .request(req)
+          .protocol(okhttp3.Protocol.HTTP_1_1)
+          .code(200)
+          .message("OK")
+          .body(okhttp3.ResponseBody.Companion.run { envelope.toString().toResponseBody(jsonMediaType) })
+          .build()
+      }
+      .build()
+
+    val wiredLlm = ExternalLlmClient(keyVault = keyVault, geminiAi = gemini, httpClient = mockHttp)
+    val unifiedAi = UnifiedAiService(geminiAi = gemini, llmClient = wiredLlm, providerRegistry = registry)
+    val wiredCodeBridge = CodeBridgeService(geminiAi = gemini, unifiedAi = unifiedAi)
+
+    val devVm = com.example.motionlab.viewmodel.DeveloperViewModel(
+      appContext = context,
+      devRepo = com.example.motionlab.data.DeveloperFirestoreRepository(context),
+      coreRepo = com.example.motionlab.data.FirestoreRepository(context),
+      keyVault = keyVault,
+      llmClient = wiredLlm,
+      voiceClient = voiceClient,
+      mcpClient = mcpClient,
+      orchestrator = orchestrator,
+      codeBridge = wiredCodeBridge,
+      qualityInspector = QualityInspectorService(),
+      audioPlayer = AudioPlaybackEngine(),
+      googleAuthManager = com.example.motionlab.firebase.SharedGoogleAuthManager(context, null),
+      providerRegistry = registry
+    )
+
+    // 1. Activate FreeModel everywhere -> all 7 internal agents + external agent auto-wired
+    devVm.setGlobalDefaultProvider("prov_freemodel", applyToAllAgents = true)
+    assertEquals("prov_freemodel", registry.globalDefaultProviderId.value)
+    assertTrue("All internal agents must switch to FreeModel", devVm.internalAgents.value.all {
+      it.providerId == "prov_freemodel" && it.modelId == "qwen-2.5-72b-instruct"
+    })
+    assertTrue("External agent must be auto-created for FreeModel", devVm.externalAgents.value.any {
+      it.providerId == "prov_freemodel"
+    })
+
+    // 2. Autonomous Video Plan routes through FreeModel
+    val plan = unifiedAi.generateProductionPlan(CreativeBrief(prompt = "Tech intro video", durationSeconds = 15))
+    assertEquals("Code Launch", plan.projectTitle)
+    assertEquals(1, plan.scenes.size)
+
+    // 3. Code-to-Video Generation + Compilation routes through FreeModel
+    val genCode = wiredCodeBridge.generateCodeFromPrompt("Tech launch intro", CodeFramework.REMOTION_REACT).getOrThrow()
+    assertTrue(genCode.contains("Composition"))
+    val (_, compiledProj) = wiredCodeBridge.compileCodeToEditableProject(genCode, CodeFramework.REMOTION_REACT).getOrThrow()
+    assertEquals("Demo Video", compiledProj.title)
+    assertTrue("All 3 AI calls must hit FreeModel /v1/chat/completions", hitEndpoints.size == 3 && hitEndpoints.all { it == "https://freemodel.in/v1/chat/completions" })
+
+    keyVault.deleteKey("vault_ai_prov_freemodel")
+  }
+
+  @Test
+  fun testPermanentApiKeysAndProvidersSurviveRestartUntilExplicitDelete() {
+    val vaultId = "vault_permanent_user_key_test"
+    val rawSecret = "fm_live_permanent_secret_99887766"
+
+    // 1. Store key once
+    assertTrue(keyVault.storeKey(vaultId, rawSecret, "FreeModel Permanent"))
+    assertTrue(keyVault.hasKey(vaultId))
+    assertEquals(rawSecret, keyVault.getKey(vaultId))
+
+    // 2. Simulate app restart (brand new SecureKeyVault instance)
+    val restartedVault = SecureKeyVault(context)
+    assertTrue("Key must survive app restart", restartedVault.hasKey(vaultId))
+    assertEquals(rawSecret, restartedVault.getKey(vaultId))
+
+    // 3. Simulate OEM AndroidKeyStore / primary SharedPreferences wipe -> must auto-recover from durable encrypted mirror!
+    context.getSharedPreferences("motionlab_encrypted_vault_v1", android.content.Context.MODE_PRIVATE)
+      .edit().clear().commit()
+    val recoveredVault = SecureKeyVault(context)
+    assertTrue("Key must auto-recover from encrypted durable mirror", recoveredVault.hasKey(vaultId))
+    assertEquals(rawSecret, recoveredVault.getKey(vaultId))
+
+    // 4. Custom Voice Provider & MCP Server persist across registry restart
+    val registry1 = ActiveAiProviderRegistry(context, recoveredVault)
+    val customVoice = VoiceProviderConfig(
+      id = "voice_custom_persist",
+      name = "My Permanent Voice API",
+      type = VoiceProviderType.CUSTOM,
+      baseUrl = "https://voice.example.com",
+      endpointPath = "/v1/tts",
+      authMethod = AuthMethod.BEARER_TOKEN,
+      vaultKeyId = vaultId
+    )
+    registry1.saveVoiceProviders(listOf(customVoice))
+    val mcpServer = McpServerConfig(
+      id = "mcp_persist_1",
+      name = "Studio MCP",
+      serverUrl = "https://mcp.example.com/rpc",
+      authMethod = AuthMethod.BEARER_TOKEN,
+      vaultKeyId = vaultId
+    )
+    registry1.saveMcpServers(listOf(mcpServer))
+
+    val registry2 = ActiveAiProviderRegistry(context, SecureKeyVault(context))
+    val loadedVoice = registry2.loadVoiceProviders(emptyList()).firstOrNull { it.id == "voice_custom_persist" }
+    assertNotNull("Custom Voice provider must survive restart", loadedVoice)
+    assertNotEquals(ConnectionStatus.NOT_CONFIGURED, loadedVoice!!.connectionStatus)
+    val loadedMcp = registry2.loadMcpServers().firstOrNull { it.id == "mcp_persist_1" }
+    assertNotNull("MCP server must survive restart", loadedMcp)
+    assertEquals("Studio MCP", loadedMcp!!.name)
+
+    // 5. Explicit user deletion removes key permanently from BOTH primary and durable mirror
+    recoveredVault.deleteKey(vaultId)
+    val afterDeleteVault = SecureKeyVault(context)
+    assertFalse("Deleted key must stay deleted after restart", afterDeleteVault.hasKey(vaultId))
+    assertNull(afterDeleteVault.getKey(vaultId))
   }
 }

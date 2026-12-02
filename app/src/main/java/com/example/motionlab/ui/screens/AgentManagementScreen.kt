@@ -45,6 +45,7 @@ fun AgentManagementScreen(
   var activeTab by remember { mutableStateOf(AgentMgmtTab.AGENTS) }
   val agents by devViewModel.internalAgents.collectAsState()
   val providers by devViewModel.aiProviders.collectAsState()
+  val globalDefaultId by devViewModel.globalDefaultProviderId.collectAsState()
   val voiceProviders by devViewModel.voiceProviders.collectAsState()
   val logs by devViewModel.agentExecutionLogs.collectAsState()
   val orchState by devViewModel.orchestratorState.collectAsState()
@@ -104,6 +105,32 @@ fun AgentManagementScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
           ) {
+            item {
+              Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MotionLabSurface,
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .border(1.dp, MotionLabAccent.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+              ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                  Text("Apply One Provider to All Agents & App Features", color = MotionLabAccent, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                  Text("Tap any configured provider to power all 7 agents, video creation, code bridge & editor.", color = MotionLabTextMuted, fontSize = 11.sp)
+                  Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                  ) {
+                    providers.filter { it.enabled }.forEach { prov ->
+                      FilterChip(
+                        selected = prov.id == globalDefaultId,
+                        onClick = { devViewModel.setGlobalDefaultProvider(prov.id, applyToAllAgents = true) },
+                        label = { Text(prov.name.substringBefore(" ("), fontSize = 11.sp) }
+                      )
+                    }
+                  }
+                }
+              }
+            }
             items(agents, key = { it.id }) { agent ->
               val prov = providers.firstOrNull { it.id == agent.providerId }
               Surface(

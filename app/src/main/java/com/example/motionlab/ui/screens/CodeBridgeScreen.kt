@@ -3,8 +3,10 @@ package com.example.motionlab.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -30,6 +32,10 @@ fun CodeBridgeScreen(
   viewModel: MotionLabViewModel
 ) {
   val state by viewModel.codeBridgeState.collectAsState()
+  val aiProviders by viewModel.aiProviders.collectAsState()
+  val globalDefaultId by viewModel.globalDefaultProviderId.collectAsState()
+  val activeProviderLabel = remember(aiProviders, globalDefaultId) { viewModel.activeAiProviderLabel() }
+  var videoCodePrompt by remember { mutableStateOf("") }
 
   BackHandler { viewModel.navigateTo(ScreenDestination.HOME) }
 
@@ -40,7 +46,7 @@ fun CodeBridgeScreen(
         title = {
           Column {
             Text("AI Code Bridge", color = MotionLabTextMain, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-            Text("Static Sandbox + Gemini Composition Compiler", color = MotionLabAccent, fontSize = 10.sp)
+            Text("Active AI: $activeProviderLabel", color = MotionLabAccent, fontSize = 10.sp)
           }
         },
         navigationIcon = {
@@ -59,6 +65,23 @@ fun CodeBridgeScreen(
       contentPadding = PaddingValues(16.dp),
       verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+      if (aiProviders.isNotEmpty()) {
+        item {
+          Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            aiProviders.filter { it.enabled }.forEach { prov ->
+              FilterChip(
+                selected = prov.id == globalDefaultId,
+                onClick = { viewModel.selectGlobalAiProvider(prov.id) },
+                label = { Text(prov.name.substringBefore(" ("), fontSize = 11.sp) }
+              )
+            }
+          }
+        }
+      }
+
       item {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
           CodeFramework.entries.forEach { fw ->
@@ -67,6 +90,39 @@ fun CodeBridgeScreen(
               onClick = { viewModel.loadCodeBridgeSample(fw) },
               label = { Text(fw.displayName.substringBefore(" ("), fontSize = 11.sp) }
             )
+          }
+        }
+      }
+
+      item {
+        Surface(
+          shape = RoundedCornerShape(16.dp),
+          color = MotionLabSurface,
+          modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MotionLabAccent.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+        ) {
+          Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Create Video with Code (AI Generator)", color = MotionLabAccent, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+            OutlinedTextField(
+              value = videoCodePrompt,
+              onValueChange = { videoCodePrompt = it },
+              placeholder = { Text("Describe the video (e.g. 15s tech launch intro with kinetic titles)...", fontSize = 12.sp) },
+              minLines = 2,
+              maxLines = 4,
+              enabled = !state.isCompiling,
+              modifier = Modifier.fillMaxWidth().testTag("code_bridge_ai_prompt")
+            )
+            Button(
+              onClick = { viewModel.generateVideoCodeWithAi(videoCodePrompt, autoCompile = true) },
+              enabled = !state.isCompiling && videoCodePrompt.trim().length >= 3,
+              modifier = Modifier.fillMaxWidth().testTag("code_bridge_generate_video_btn"),
+              colors = ButtonDefaults.buttonColors(containerColor = MotionLabPrimary)
+            ) {
+              Icon(Icons.Filled.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Generate Code & Build Video", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+            }
           }
         }
       }
@@ -125,7 +181,7 @@ fun CodeBridgeScreen(
             }
 
             Text(
-              text = "Security Sandbox blocks shell/OS/network execution. Code is structurally compiled via Gemini into native editable MOTIONLAB AI timelines (no remote Node/Python worker runs untrusted code).",
+              text = "Security Sandbox blocks shell/OS/network execution. Code is structurally compiled via your active AI provider into native editable MOTIONLAB AI timelines.",
               color = MotionLabTextMuted,
               fontSize = 10.sp,
               lineHeight = 14.sp

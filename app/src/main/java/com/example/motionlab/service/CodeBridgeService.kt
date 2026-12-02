@@ -12,7 +12,8 @@ import com.example.motionlab.model.*
  * 3. Separate AI Developer Companion proposes minimal patches requiring explicit user approval.
  */
 class CodeBridgeService(
-  private val geminiAi: GeminiAiService
+  private val geminiAi: GeminiAiService,
+  private val unifiedAi: UnifiedAiService? = null
 ) {
 
   private val dangerousPatterns = listOf(
@@ -96,6 +97,25 @@ class CodeBridgeService(
     )
   }
 
+  suspend fun generateCodeFromPrompt(
+    prompt: String,
+    framework: CodeFramework
+  ): Result<String> {
+    return try {
+      val generated = if (unifiedAi != null) {
+        unifiedAi.generateVideoCodeFromPrompt(prompt, framework)
+      } else {
+        geminiAi.runDeveloperPrompt(
+          systemPrompt = "Return ONLY clean, sandbox-safe ${framework.displayName} video composition code without markdown fences.",
+          userPrompt = "Write a complete ${framework.displayName} video composition for: $prompt"
+        )
+      }
+      Result.success(generated)
+    } catch (e: Exception) {
+      Result.failure(e)
+    }
+  }
+
   suspend fun compileCodeToEditableProject(
     code: String,
     framework: CodeFramework
@@ -106,7 +126,11 @@ class CodeBridgeService(
     }
 
     return try {
-      val analysis = geminiAi.analyzeCodeComposition(code, framework)
+      val analysis = if (unifiedAi != null) {
+        unifiedAi.analyzeCodeComposition(code, framework)
+      } else {
+        geminiAi.analyzeCodeComposition(code, framework)
+      }
       val clips = mutableListOf<VideoClip>()
       val overlays = mutableListOf<TextOverlayItem>()
       val scenes = mutableListOf<StoryboardScene>()
@@ -199,7 +223,11 @@ class CodeBridgeService(
    */
   suspend fun proposeRepair(code: String, errorLog: String): Result<CodeRepairProposal> {
     return try {
-      val proposal = geminiAi.diagnoseAndRepairCode(code, errorLog)
+      val proposal = if (unifiedAi != null) {
+        unifiedAi.diagnoseAndRepairCode(code, errorLog)
+      } else {
+        geminiAi.diagnoseAndRepairCode(code, errorLog)
+      }
       Result.success(proposal)
     } catch (e: Exception) {
       Result.failure(e)

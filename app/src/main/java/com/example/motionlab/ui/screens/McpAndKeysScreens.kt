@@ -251,10 +251,21 @@ fun ApiKeyManagementScreen(
   val vaultEntries by devViewModel.vaultEntries.collectAsState()
   val aiProviders by devViewModel.aiProviders.collectAsState()
   val voiceProviders by devViewModel.voiceProviders.collectAsState()
+  val mcpServers by devViewModel.mcpServers.collectAsState()
   val requireBillableConfirm by devViewModel.requireBillableConfirmation.collectAsState()
 
   var addKeyTarget by remember { mutableStateOf<Pair<String, String>?>(null) } // (vaultKeyId, label)
+  var deleteKeyTarget by remember { mutableStateOf<Pair<String, String>?>(null) } // (vaultKeyId, label)
   var rawSecretInput by remember { mutableStateOf("") }
+
+  val knownVaultIds = remember(aiProviders, voiceProviders, mcpServers) {
+    (aiProviders.map { it.vaultKeyId } + voiceProviders.map { it.vaultKeyId } + mcpServers.map { it.vaultKeyId })
+      .filter { it.isNotBlank() }
+      .toSet()
+  }
+  val extraVaultEntries = remember(vaultEntries, knownVaultIds) {
+    vaultEntries.filter { it.vaultKeyId !in knownVaultIds }
+  }
 
   BackHandler { viewModel.navigateTo(ScreenDestination.DEVELOPER_MODE_HUB) }
 
@@ -277,7 +288,7 @@ fun ApiKeyManagementScreen(
       contentPadding = PaddingValues(16.dp),
       verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-      // Security & Cost Safeguards Card
+      // Security & Permanent Persistence Card
       item {
         Surface(
           shape = RoundedCornerShape(14.dp),
@@ -285,9 +296,9 @@ fun ApiKeyManagementScreen(
           modifier = Modifier.fillMaxWidth().border(1.dp, MotionLabAccent.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
         ) {
           Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Android Keystore AES-256-GCM Vault", color = MotionLabAccent, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            Text("Permanent Encrypted Key Vault (AES-256-GCM)", color = MotionLabAccent, fontWeight = FontWeight.Bold, fontSize = 14.sp)
             Text(
-              text = "All third-party API keys are encrypted locally on-device via Android Keystore, masked in UI, redacted from logs, and NEVER synced to Firestore. Built-in Gemini uses keyless Firebase App Check.",
+              text = "Add a key once and it stays saved permanently on your device across restarts and updates until you explicitly delete it. Keys are encrypted locally, masked in UI, and never sent to Firestore.",
               color = MotionLabTextSecondary,
               fontSize = 11.sp,
               lineHeight = 16.sp
@@ -314,7 +325,7 @@ fun ApiKeyManagementScreen(
 
       // Quick Configure Key per Provider
       item {
-        Text("AI & Voice Provider Credentials", color = MotionLabTextMain, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+        Text("AI & Voice Provider Credentials (${vaultEntries.size} Saved Permanently)", color = MotionLabTextMain, fontWeight = FontWeight.Bold, fontSize = 14.sp)
       }
 
       items(aiProviders.filter { !it.isBuiltIn && it.authMethod != AuthMethod.NONE }, key = { "k_${it.id}" }) { p ->
@@ -324,7 +335,7 @@ fun ApiKeyManagementScreen(
           masked = devViewModel.getKeyMask(p.vaultKeyId),
           hasKey = devViewModel.hasStoredKey(p.vaultKeyId),
           onSet = { addKeyTarget = p.vaultKeyId to p.name; rawSecretInput = "" },
-          onDelete = { devViewModel.deleteVaultApiKey(p.vaultKeyId) }
+          onDelete = { deleteKeyTarget = p.vaultKeyId to p.name }
         )
       }
 
@@ -335,13 +346,34 @@ fun ApiKeyManagementScreen(
           masked = devViewModel.getKeyMask(v.vaultKeyId),
           hasKey = devViewModel.hasStoredKey(v.vaultKeyId),
           onSet = { addKeyTarget = v.vaultKeyId to v.name; rawSecretInput = "" },
-          onDelete = { devViewModel.deleteVaultApiKey(v.vaultKeyId) }
+          onDelete = { deleteKeyTarget = v.vaultKeyId to v.name }
         )
       }
 
-      if (vaultEntries.isNotEmpty()) {
+      items(mcpServers.filter { it.authMethod != AuthMethod.NONE && it.vaultKeyId.isNotBlank() }, key = { "mk_${it.id}" }) { m ->
+        KeyVaultRow(
+          label = m.name,
+          subtitle = "MCP Server • ${m.serverUrl}",
+          masked = devViewModel.getKeyMask(m.vaultKeyId),
+          hasKey = devViewModel.hasStoredKey(m.vaultKeyId),
+          onSet = { addKeyTarget = m.vaultKeyId to m.name; rawSecretInput = "" },
+          onDelete = { deleteKeyTarget = m.vaultKeyId to m.name }
+        )
+      }
+
+      if (extraVaultEntries.isNotEmpty()) {
         item {
-          Text("Active Encrypted Vault Entries (${vaultEntries.size})", color = MotionLabTextSecondary, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+          Text("Other Saved Vault Keys (${extraVaultEntries.size})", color = MotionLabTextSecondary, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+        }
+        items(extraVaultEntries, key = { "extra_${it.vaultKeyId}" }) { entry ->
+          KeyVaultRow(
+            label = entry.label,
+            subtitle = "Vault ID • ${entry.vaultKeyId}",
+            masked = entry.maskedPreview,
+            hasKey = true,
+            onSet = { addKeyTarget = entry.vaultKeyId to entry.label; rawSecretInput = "" },
+            onDelete = { deleteKeyTarget = entry.vaultKeyId to entry.label }
+          )
         }
       }
     }
@@ -351,15 +383,22 @@ fun ApiKeyManagementScreen(
     AlertDialog(
       onDismissRequest = { addKeyTarget = null },
       containerColor = MotionLabSurface,
-      title = { Text("Encrypt API Key: $label", color = MotionLabTextMain, fontWeight = FontWeight.Bold) },
+      title = { Text("Save Permanent API Key: $label", color = MotionLabTextMain, fontWeight = FontWeight.Bold) },
       text = {
-        OutlinedTextField(
-          value = rawSecretInput,
-          onValueChange = { rawSecretInput = it },
-          label = { Text("Paste API Key") },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth().testTag("vault_secret_input")
-        )
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          Text(
+            text = "Saved permanently on this device until you delete it.",
+            color = MotionLabTextSecondary,
+            fontSize = 11.sp
+          )
+          OutlinedTextField(
+            value = rawSecretInput,
+            onValueChange = { rawSecretInput = it },
+            label = { Text("Paste API Key") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("vault_secret_input")
+          )
+        }
       },
       confirmButton = {
         Button(
@@ -370,10 +409,38 @@ fun ApiKeyManagementScreen(
           },
           colors = ButtonDefaults.buttonColors(containerColor = MotionLabPrimary),
           modifier = Modifier.testTag("vault_save_key_btn")
-        ) { Text("Save Encrypted") }
+        ) { Text("Save Permanently") }
       },
       dismissButton = {
         TextButton(onClick = { addKeyTarget = null }) { Text("Cancel", color = MotionLabTextSecondary) }
+      }
+    )
+  }
+
+  deleteKeyTarget?.let { (vaultId, label) ->
+    AlertDialog(
+      onDismissRequest = { deleteKeyTarget = null },
+      containerColor = MotionLabSurface,
+      title = { Text("Delete Saved API Key?", color = MotionLabTextMain, fontWeight = FontWeight.Bold) },
+      text = {
+        Text(
+          text = "Remove the permanently stored key for '$label'? You will need to enter it again if you want to reconnect this provider later.",
+          color = MotionLabTextSecondary,
+          fontSize = 12.sp
+        )
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            devViewModel.deleteVaultApiKey(vaultId)
+            deleteKeyTarget = null
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = MotionLabError),
+          modifier = Modifier.testTag("vault_confirm_delete_btn")
+        ) { Text("Delete Key") }
+      },
+      dismissButton = {
+        TextButton(onClick = { deleteKeyTarget = null }) { Text("Keep Key", color = MotionLabTextSecondary) }
       }
     )
   }
@@ -391,21 +458,25 @@ private fun KeyVaultRow(
   Surface(
     shape = RoundedCornerShape(12.dp),
     color = MotionLabSurface,
-    modifier = Modifier.fillMaxWidth().border(1.dp, MotionLabBorder, RoundedCornerShape(12.dp))
+    modifier = Modifier.fillMaxWidth().border(1.dp, if (hasKey) MotionLabAccent.copy(alpha = 0.35f) else MotionLabBorder, RoundedCornerShape(12.dp))
   ) {
     Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
       Column(modifier = Modifier.weight(1f)) {
         Text(label, color = MotionLabTextMain, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
         Text(subtitle, color = MotionLabTextMuted, fontSize = 11.sp)
-        Text(masked, color = if (hasKey) MotionLabAccent else MotionLabWarning, fontSize = 11.sp)
+        Text(
+          text = if (hasKey) "Saved permanently • $masked" else "Not configured",
+          color = if (hasKey) MotionLabAccent else MotionLabWarning,
+          fontSize = 11.sp
+        )
       }
       OutlinedButton(
         onClick = onSet,
         border = androidx.compose.foundation.BorderStroke(1.dp, MotionLabBorder)
-      ) { Text(if (hasKey) "Rotate" else "Add Key", color = MotionLabTextMain, fontSize = 11.sp) }
+      ) { Text(if (hasKey) "Update" else "Add Key", color = MotionLabTextMain, fontSize = 11.sp) }
       if (hasKey) {
         IconButton(onClick = onDelete) {
-          Icon(Icons.Filled.DeleteOutline, contentDescription = "Revoke Key", tint = MotionLabError, modifier = Modifier.size(18.dp))
+          Icon(Icons.Filled.DeleteOutline, contentDescription = "Delete Saved Key", tint = MotionLabError, modifier = Modifier.size(18.dp))
         }
       }
     }

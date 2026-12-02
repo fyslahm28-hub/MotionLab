@@ -170,6 +170,11 @@ fun SharedGoogleAuthModal(
 
         if (!session.authError.isNullOrBlank()) {
           Spacer(modifier = Modifier.height(12.dp))
+          val errText = session.authError
+          val sha1Match = remember(errText) {
+            Regex("""APK SHA-1:\s*([0-9A-Fa-f:]{40,60})""").find(errText)?.groupValues?.getOrNull(1)
+          }
+          var copiedSha by remember(errText) { mutableStateOf(false) }
           Surface(
             shape = RoundedCornerShape(10.dp),
             color = MotionLabError.copy(alpha = 0.14f),
@@ -177,13 +182,37 @@ fun SharedGoogleAuthModal(
               .fillMaxWidth()
               .border(1.dp, MotionLabError.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
           ) {
-            Text(
-              text = session.authError,
-              color = MotionLabError,
-              fontSize = 11.sp,
+            Column(
               modifier = Modifier.padding(10.dp),
-              textAlign = TextAlign.Center
-            )
+              horizontalAlignment = Alignment.CenterHorizontally,
+              verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+              Text(
+                text = errText,
+                color = MotionLabError,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                textAlign = TextAlign.Center
+              )
+              if (!sha1Match.isNullOrBlank()) {
+                OutlinedButton(
+                  onClick = {
+                    val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("MOTIONLAB APK SHA-1", sha1Match))
+                    copiedSha = true
+                  },
+                  contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                  modifier = Modifier.height(34.dp)
+                ) {
+                  Text(
+                    text = if (copiedSha) "SHA-1 Copied!" else "Copy APK SHA-1",
+                    color = MotionLabTextMain,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold
+                  )
+                }
+              }
+            }
           }
         }
 

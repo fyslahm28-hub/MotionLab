@@ -31,9 +31,7 @@ class FirestoreRepository private constructor(
 
   constructor(context: Context) : this({
     val appCtx = context.applicationContext
-    val dbIdRes = appCtx.resources.getIdentifier("firestore_database_id", "string", appCtx.packageName)
-    val dbId = if (dbIdRes != 0) appCtx.getString(dbIdRes).ifBlank { "(default)" } else "(default)"
-    FirebaseFirestore.getInstance(dbId)
+    FirebaseFirestore.getInstance(appCtx.getString(R.string.firestore_database_id))
   })
 
   private val db: FirebaseFirestore by lazy { dbProvider() }
