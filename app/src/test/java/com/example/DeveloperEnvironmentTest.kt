@@ -776,4 +776,68 @@ class DeveloperEnvironmentTest {
     assertFalse("Deleted key must stay deleted after restart", afterDeleteVault.hasKey(vaultId))
     assertNull(afterDeleteVault.getKey(vaultId))
   }
+
+  @Test
+  fun testAdminEmailRecognitionCodeBridgePermissionAndLicenseExpiryRevert() {
+    val licenseService = com.example.motionlab.service.LicenseService()
+
+    // 1. Standard/default user has AI_CODE_BRIDGE enabled out-of-the-box (never blocked on AI Code Bridge)
+    val standardUser = com.example.motionlab.model.LicenseState()
+    assertFalse(standardUser.isAdmin)
+    assertTrue(
+      "AI Code Bridge must be enabled by default so users can compile code to video",
+      licenseService.hasPermission(standardUser, com.example.motionlab.model.FeaturePermission.AI_CODE_BRIDGE)
+    )
+
+    // 2. foysalahamad102@gmail.com is recognized as Super Admin with 100% full access to every permission
+    val adminUser = com.example.motionlab.model.LicenseState(
+      userId = "uid_admin_foysal",
+      ownerEmail = "foysalahamad102@gmail.com",
+      role = "user" // even if role was initially "user", email makes them admin
+    )
+    assertTrue("foysalahamad102@gmail.com must be recognized as admin", adminUser.isAdmin)
+    val effectiveAdmin = licenseService.evaluateEffectiveState(adminUser)
+    assertEquals("admin", effectiveAdmin.role)
+    assertEquals(com.example.motionlab.model.LicenseTier.STUDIO_ENTERPRISE, effectiveAdmin.tier)
+    com.example.motionlab.model.FeaturePermission.entries.forEach { perm ->
+      assertTrue(
+        "Admin foysalahamad102@gmail.com must have unrestricted permission: ${perm.name}",
+        licenseService.hasPermission(effectiveAdmin, perm)
+      )
+    }
+
+    // 3. Valid 1-device Pro license remains active before expiry date
+    val activeProLicense = com.example.motionlab.model.LicenseState(
+      userId = "uid_pro_user",
+      ownerEmail = "creator@example.com",
+      licenseKey = "MLAB-PRO-1234-5678",
+      tier = com.example.motionlab.model.LicenseTier.PRO_CREATOR,
+      expiryDate = "2099-12-31",
+      maxDevices = 1,
+      assignedDeviceId = "dev_12345678",
+      activePermissions = com.example.motionlab.model.FeaturePermission.entries.toSet(),
+      exportMonthlyLimit = 500
+    )
+    val effectiveActive = licenseService.evaluateEffectiveState(activeProLicense)
+    assertEquals(com.example.motionlab.model.LicenseTier.PRO_CREATOR, effectiveActive.tier)
+    assertTrue(licenseService.hasPermission(effectiveActive, com.example.motionlab.model.FeaturePermission.UHD_4K_EXPORT))
+
+    // 4. Expired license automatically reverts to standard Free User
+    val expiredProLicense = activeProLicense.copy(expiryDate = "2020-01-01")
+    assertTrue(licenseService.isExpired(expiredProLicense.expiryDate))
+    val effectiveExpired = licenseService.evaluateEffectiveState(expiredProLicense)
+    assertEquals(
+      "Expired license must automatically revert to FREE standard user",
+      com.example.motionlab.model.LicenseTier.FREE,
+      effectiveExpired.tier
+    )
+    assertFalse(
+      "Expired license must lose Pro-only 4K 60fps entitlement",
+      licenseService.hasPermission(effectiveExpired, com.example.motionlab.model.FeaturePermission.UHD_4K_EXPORT)
+    )
+    assertTrue(
+      "Reverted standard user still retains core AI Code Bridge access",
+      licenseService.hasPermission(effectiveExpired, com.example.motionlab.model.FeaturePermission.AI_CODE_BRIDGE)
+    )
+  }
 }

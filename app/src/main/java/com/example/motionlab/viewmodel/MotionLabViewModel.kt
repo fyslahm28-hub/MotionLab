@@ -202,9 +202,57 @@ class MotionLabViewModel(
 
   init {
     startPlaybackTicker()
+    observeGoogleSessionForAdminSync()
     if (repository.isAuthenticated()) {
       bootstrapUserAndStreams()
     }
+  }
+
+  private fun observeGoogleSessionForAdminSync() {
+    viewModelScope.launch {
+      googleAuthManager.session.collect { session ->
+        if (session.isConnected) {
+          val email = session.email.trim()
+          if (email.lowercase() in LicenseState.BOOTSTRAP_ADMIN_EMAILS) {
+            val cur = _licenseState.value
+            if (!cur.isAdmin || cur.ownerEmail != email) {
+              _licenseState.value = licenseService.evaluateEffectiveState(
+                cur.copy(
+                  userId = session.uid.orEmpty().ifBlank { cur.userId },
+                  displayName = session.displayName.ifBlank { cur.displayName },
+                  ownerEmail = email,
+                  role = "admin",
+                  tier = LicenseTier.STUDIO_ENTERPRISE,
+                  activePermissions = FeaturePermission.entries.toSet(),
+                  exportMonthlyLimit = maxOf(cur.exportMonthlyLimit, 10000)
+                )
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+
+  fun getInstallationDeviceId(): String {
+    val prefs = appContext.getSharedPreferences("motionlab_device_installation", Context.MODE_PRIVATE)
+    val saved = prefs.getString("installation_device_id", null)
+    if (!saved.isNullOrBlank()) return saved
+    val androidId = try {
+      android.provider.Settings.Secure.getString(
+        appContext.contentResolver,
+        android.provider.Settings.Secure.ANDROID_ID
+      )
+    } catch (_: Exception) {
+      null
+    }
+    val resolved = if (!androidId.isNullOrBlank() && androidId != "9774d56d682e549c") {
+      "dev_${androidId.take(24)}"
+    } else {
+      "dev_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+    }
+    prefs.edit().putString("installation_device_id", resolved).apply()
+    return resolved
   }
 
   /**
@@ -212,6 +260,20 @@ class MotionLabViewModel(
    * Starts Firestore cloud sync without losing any local editor state.
    */
   fun onGoogleSessionConnected() {
+    val session = googleAuthManager.session.value
+    if (session.isConnected && session.email.trim().lowercase() in LicenseState.BOOTSTRAP_ADMIN_EMAILS) {
+      _licenseState.value = licenseService.evaluateEffectiveState(
+        _licenseState.value.copy(
+          userId = session.uid.orEmpty().ifBlank { _licenseState.value.userId },
+          displayName = session.displayName,
+          ownerEmail = session.email.trim(),
+          role = "admin",
+          tier = LicenseTier.STUDIO_ENTERPRISE,
+          activePermissions = FeaturePermission.entries.toSet(),
+          exportMonthlyLimit = 10000
+        )
+      )
+    }
     if (!repository.isAuthenticated()) return
     _firestoreError.value = null
     bootstrapUserAndStreams()
@@ -241,7 +303,7 @@ class MotionLabViewModel(
     realtimeObserversJob = viewModelScope.launch {
       val profileRes = repository.ensureUserProfile()
       if (profileRes.isSuccess) {
-        val state = profileRes.getOrThrow()
+        val state = licenseService.evaluateEffectiveState(profileRes.getOrThrow())
         _licenseState.value = state
         startAdminOrScopedAuditStream(state.isAdmin)
       } else {
@@ -259,9 +321,16 @@ class MotionLabViewModel(
         .catch { err -> handleStreamFailure("profile", err) }
         .collect { profile ->
           val prevAdmin = _licenseState.value.isAdmin
-          _licenseState.value = profile
-          if (profile.isAdmin != prevAdmin) {
-            startAdminOrScopedAuditStream(profile.isAdmin)
+          val effective = licenseService.evaluateEffectiveState(profile)
+          _licenseState.value = effective
+          if (!profile.isAdmin && profile.licenseKey.isNotBlank() && licenseService.isExpired(profile.expiryDate)) {
+            launch {
+              repository.revertExpiredUserLicenseToFree(profile.userId)
+              showSnackbar("License key expired (${profile.expiryDate}). Account reverted to standard Free User.")
+            }
+          }
+          if (effective.isAdmin != prevAdmin) {
+            startAdminOrScopedAuditStream(effective.isAdmin)
           }
         }
     }
@@ -1463,13 +1532,14 @@ class MotionLabViewModel(
   fun redeemLicenseKey(code: String) {
     googleAuthManager.requestAuthIfNeeded(
       featureName = "License Key Verification",
-      reason = "Connect your Google account once to bind and verify license keys against your account.",
+      reason = "Connect your Google account once to bind and verify this 1-device license key.",
       requiredScope = GoogleOAuthScope.CLOUD_SYNC
     ) {
       viewModelScope.launch {
-        val res = repository.redeemLicenseKey(code)
+        val deviceId = getInstallationDeviceId()
+        val res = repository.redeemLicenseKey(code, deviceId)
         if (res.isSuccess) {
-          showSnackbar("License activated! Tier upgraded to ${res.getOrThrow().displayName}")
+          showSnackbar("License activated on this device! Upgraded to ${res.getOrThrow().displayName}")
         } else {
           showSnackbar(res.exceptionOrNull()?.localizedMessage ?: "License activation failed.")
         }
@@ -1480,7 +1550,7 @@ class MotionLabViewModel(
   fun adminCreateLicense(
     code: String,
     tier: LicenseTier,
-    maxDevices: Int,
+    maxDevices: Int = 1,
     exportMonthlyLimit: Int,
     expiryDate: String
   ) {
@@ -1491,12 +1561,19 @@ class MotionLabViewModel(
     ) {
       viewModelScope.launch {
         val perms = when (tier) {
-          LicenseTier.FREE -> setOf(FeaturePermission.AI_VIDEO_CREATION, FeaturePermission.SRT_STUDIO)
+          LicenseTier.FREE -> LicenseState.DEFAULT_FREE_PERMISSIONS
           LicenseTier.PRO_CREATOR -> FeaturePermission.entries.toSet()
           LicenseTier.STUDIO_ENTERPRISE -> FeaturePermission.entries.toSet()
         }
-        val res = repository.createManagedLicense(code, tier, maxDevices, exportMonthlyLimit, expiryDate, perms)
-        if (res.isSuccess) showSnackbar("Issued license key '${res.getOrThrow()}' in Firestore")
+        val res = repository.createManagedLicense(
+          code = code,
+          tier = tier,
+          maxDevices = 1,
+          exportMonthlyLimit = exportMonthlyLimit,
+          expiryDate = expiryDate,
+          permissions = perms
+        )
+        if (res.isSuccess) showSnackbar("Issued 1-Device License '${res.getOrThrow()}' (Expires $expiryDate)")
         else showSnackbar("Failed to create license: ${res.exceptionOrNull()?.localizedMessage}")
       }
     }
@@ -1512,6 +1589,20 @@ class MotionLabViewModel(
         val res = repository.toggleLicenseActive(code, active)
         if (res.isSuccess) showSnackbar("License $code ${if (active) "activated" else "revoked"}")
         else showSnackbar("Failed: ${res.exceptionOrNull()?.localizedMessage}")
+      }
+    }
+  }
+
+  fun adminDeleteLicense(code: String) {
+    googleAuthManager.requestAuthIfNeeded(
+      featureName = "Admin License Delete",
+      reason = "Verify your administrator Google account to delete this license key.",
+      requiredScope = GoogleOAuthScope.CLOUD_SYNC
+    ) {
+      viewModelScope.launch {
+        val res = repository.deleteManagedLicense(code)
+        if (res.isSuccess) showSnackbar("Deleted license key '$code'")
+        else showSnackbar("Failed to delete: ${res.exceptionOrNull()?.localizedMessage}")
       }
     }
   }

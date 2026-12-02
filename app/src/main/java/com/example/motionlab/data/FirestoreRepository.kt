@@ -40,7 +40,11 @@ class FirestoreRepository private constructor(
     get() = runCatching { Firebase.auth }.getOrNull()
 
   companion object {
-    const val BOOTSTRAP_ADMIN_EMAIL = "fyslahm28@gmail.com"
+    const val BOOTSTRAP_ADMIN_EMAIL = "foysalahamad102@gmail.com"
+    val BOOTSTRAP_ADMIN_EMAILS = setOf(
+      "foysalahamad102@gmail.com",
+      "fyslahm28@gmail.com"
+    )
   }
 
   fun isAuthenticated(): Boolean = auth?.currentUser != null
@@ -59,7 +63,23 @@ class FirestoreRepository private constructor(
 
   private fun isCurrentUserBootstrapAdmin(): Boolean {
     val user = auth?.currentUser ?: return false
-    return user.email.equals(BOOTSTRAP_ADMIN_EMAIL, ignoreCase = true) && user.isEmailVerified
+    val email = user.email?.trim()?.lowercase() ?: return false
+    return email in BOOTSTRAP_ADMIN_EMAILS && user.isEmailVerified
+  }
+
+  private fun isExpiryDatePast(expiryDate: String): Boolean {
+    val clean = expiryDate.trim()
+    if (clean.isBlank() || clean.startsWith("2099")) return false
+    return try {
+      val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply {
+        isLenient = false
+      }
+      val parsed = sdf.parse(clean) ?: return false
+      val endOfExpiryDayMs = parsed.time + (24L * 60L * 60L * 1000L) - 1L
+      System.currentTimeMillis() > endOfExpiryDayMs
+    } catch (_: Exception) {
+      false
+    }
   }
 
   // ------------------------------------------------------------------
@@ -72,18 +92,42 @@ class FirestoreRepository private constructor(
     return try {
       val docRef = db.collection("users").document(uid)
       val snap = docRef.get().await()
+      val bootstrapAdmin = isCurrentUserBootstrapAdmin()
       if (snap.exists()) {
-        Result.success(parseUserProfile(snap, uid))
+        val currentProfile = parseUserProfile(snap, uid)
+        // If this user is a bootstrap admin (e.g. foysalahamad102@gmail.com) and their existing doc
+        // is not yet elevated to admin + full permissions, automatically upgrade it in Firestore.
+        if (bootstrapAdmin && (currentProfile.role != "admin" || currentProfile.activePermissions.size < FeaturePermission.entries.size)) {
+          val allPerms = FeaturePermission.entries.map { it.name }
+          docRef.update(
+            mapOf(
+              "role" to "admin",
+              "tier" to LicenseTier.STUDIO_ENTERPRISE.name,
+              "active" to true,
+              "suspended" to false,
+              "licenseKey" to "ADMIN-STUDIO-MASTER",
+              "maxDevices" to 10,
+              "exportMonthlyLimit" to 10000,
+              "expiryDate" to "2099-12-31",
+              "permissions" to allPerms,
+              "updatedAt" to FieldValue.serverTimestamp()
+            )
+          ).await()
+          val refreshed = docRef.get().await()
+          return Result.success(parseUserProfile(refreshed, uid))
+        }
+        // If non-admin user's redeemed license has expired, automatically revert their Firestore profile to standard Free user
+        if (!bootstrapAdmin && currentProfile.role != "admin" && currentProfile.licenseKey.isNotBlank() && isExpiryDatePast(currentProfile.expiryDate)) {
+          revertExpiredUserLicenseToFree(uid)
+          val refreshed = docRef.get().await()
+          return Result.success(parseUserProfile(refreshed, uid))
+        }
+        Result.success(currentProfile)
       } else {
-        val bootstrapAdmin = isCurrentUserBootstrapAdmin()
         val initialPerms = if (bootstrapAdmin) {
           FeaturePermission.entries.map { it.name }
         } else {
-          listOf(
-            FeaturePermission.AI_VIDEO_CREATION.name,
-            FeaturePermission.VOICE_CLONING.name,
-            FeaturePermission.SRT_STUDIO.name
-          )
+          LicenseState.DEFAULT_FREE_PERMISSIONS.map { it.name }
         }
         val payload = buildMap<String, Any> {
           put("userId", uid)
@@ -97,9 +141,9 @@ class FirestoreRepository private constructor(
           put("active", true)
           put("suspended", false)
           put("licenseKey", if (bootstrapAdmin) "ADMIN-STUDIO-MASTER" else "")
-          put("maxDevices", if (bootstrapAdmin) 10 else 2)
+          put("maxDevices", if (bootstrapAdmin) 10 else 1)
           put("exportCountMonth", 0)
-          put("exportMonthlyLimit", if (bootstrapAdmin) 1000 else 10)
+          put("exportMonthlyLimit", if (bootstrapAdmin) 10000 else 10)
           put("expiryDate", "2099-12-31")
           put("permissions", initialPerms)
           put("createdAt", FieldValue.serverTimestamp())
@@ -113,6 +157,31 @@ class FirestoreRepository private constructor(
       throw e
     } catch (e: Exception) {
       handleFirestoreError(e, OperationType.WRITE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun revertExpiredUserLicenseToFree(uid: String): Result<Unit> {
+    val docPath = "users/$uid"
+    return try {
+      db.collection("users").document(uid).update(
+        mapOf(
+          "licenseKey" to "",
+          "tier" to LicenseTier.FREE.name,
+          "maxDevices" to 1,
+          "assignedDeviceId" to "",
+          "exportMonthlyLimit" to 10,
+          "expiryDate" to "2099-12-31",
+          "permissions" to LicenseState.DEFAULT_FREE_PERMISSIONS.map { it.name },
+          "updatedAt" to FieldValue.serverTimestamp()
+        )
+      ).await()
+      logAuditEvent("LICENSE_EXPIRED", "License expired; account automatically reverted to standard user tier", "NORMAL")
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docPath)
       Result.failure(e)
     }
   }
@@ -161,12 +230,13 @@ class FirestoreRepository private constructor(
     }
   }
 
-  suspend fun redeemLicenseKey(rawCode: String): Result<LicenseTier> {
+  suspend fun redeemLicenseKey(rawCode: String, deviceId: String = ""): Result<LicenseTier> {
     val uid = auth?.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
     val code = rawCode.trim().uppercase()
     if (code.length < 4 || code.length > 64 || !code.matches(Regex("^[A-Za-z0-9._-]+$"))) {
       return Result.failure(IllegalArgumentException("License key format is invalid (use 4-64 letters, numbers, or dashes)."))
     }
+    val safeDeviceId = deviceId.trim().take(120)
     val licPath = "licenses/$code"
     return try {
       val licRef = db.collection("licenses").document(code)
@@ -179,42 +249,52 @@ class FirestoreRepository private constructor(
       if (!lic.active) {
         return Result.failure(IllegalStateException("License key '$code' has been revoked or deactivated."))
       }
+      if (isExpiryDatePast(lic.expiryDate)) {
+        return Result.failure(IllegalStateException("License key '$code' expired on ${lic.expiryDate}."))
+      }
       if (lic.assignedUserId.isNotBlank() && lic.assignedUserId != uid) {
-        return Result.failure(IllegalStateException("License key '$code' is already claimed by another account."))
+        return Result.failure(IllegalStateException("License key '$code' is already bound to another account/device."))
+      }
+      if (lic.assignedDeviceId.isNotBlank() && safeDeviceId.isNotBlank() && lic.assignedDeviceId != safeDeviceId) {
+        return Result.failure(IllegalStateException("License key '$code' is locked to a single device and is already active on another device."))
       }
 
-      // 1. Claim license if unassigned
-      if (lic.assignedUserId.isBlank()) {
-        licRef.update(
-          mapOf(
-            "assignedUserId" to uid,
-            "assignedEmail" to currentUserEmail(),
-            "updatedAt" to FieldValue.serverTimestamp()
-          )
-        ).await()
+      // 1. Bind license to this account & single device
+      if (lic.assignedUserId.isBlank() || (lic.assignedDeviceId.isBlank() && safeDeviceId.isNotBlank())) {
+        val claimMap = mutableMapOf<String, Any>(
+          "assignedUserId" to uid,
+          "assignedEmail" to currentUserEmail(),
+          "updatedAt" to FieldValue.serverTimestamp()
+        )
+        if (safeDeviceId.isNotBlank()) {
+          claimMap["assignedDeviceId"] = safeDeviceId
+        }
+        licRef.update(claimMap).await()
       }
 
       // 2. Apply verified entitlements to user profile
       val userPath = "users/$uid"
       try {
-        db.collection("users").document(uid).update(
-          mapOf(
-            "licenseKey" to code,
-            "tier" to lic.tier,
-            "maxDevices" to lic.maxDevices,
-            "exportMonthlyLimit" to lic.exportMonthlyLimit,
-            "expiryDate" to lic.expiryDate,
-            "permissions" to lic.permissions,
-            "active" to true,
-            "updatedAt" to FieldValue.serverTimestamp()
-          )
-        ).await()
+        val userUpdate = mutableMapOf<String, Any>(
+          "licenseKey" to code,
+          "tier" to lic.tier,
+          "maxDevices" to 1,
+          "exportMonthlyLimit" to lic.exportMonthlyLimit,
+          "expiryDate" to lic.expiryDate,
+          "permissions" to lic.permissions,
+          "active" to true,
+          "updatedAt" to FieldValue.serverTimestamp()
+        )
+        if (safeDeviceId.isNotBlank()) {
+          userUpdate["assignedDeviceId"] = safeDeviceId
+        }
+        db.collection("users").document(uid).update(userUpdate).await()
       } catch (e: Exception) {
         handleFirestoreError(e, OperationType.UPDATE, userPath)
         return Result.failure(e)
       }
 
-      logAuditEvent("LICENSE_REDEEMED", "Activated license $code (${lic.tier})", "NORMAL")
+      logAuditEvent("LICENSE_REDEEMED", "Activated license $code (${lic.tier}, expires ${lic.expiryDate}) on device $safeDeviceId", "NORMAL")
       Result.success(lic.resolvedTier())
     } catch (e: CancellationException) {
       throw e
@@ -290,7 +370,7 @@ class FirestoreRepository private constructor(
   ): Result<String> {
     val normalized = code.trim().uppercase()
     if (normalized.length < 4 || normalized.length > 64 || !normalized.matches(Regex("^[A-Za-z0-9._-]+$"))) {
-      return Result.failure(IllegalArgumentException("Invalid license code format."))
+      return Result.failure(IllegalArgumentException("Invalid license code format (use 4-64 letters, numbers, or dashes)."))
     }
     val docPath = "licenses/$normalized"
     return try {
@@ -299,18 +379,19 @@ class FirestoreRepository private constructor(
         "code" to normalized,
         "tier" to tier.name,
         "active" to true,
-        "maxDevices" to maxDevices.coerceIn(1, 50),
+        "maxDevices" to 1, // Strict 1 license key = 1 device
         "exportMonthlyLimit" to exportMonthlyLimit.coerceIn(0, 100000),
         "expiryDate" to expiryDate.take(32),
         "permissions" to permissions.map { it.name },
         "assignedUserId" to "",
         "assignedEmail" to "",
+        "assignedDeviceId" to "",
         "createdBy" to uid,
         "createdAt" to FieldValue.serverTimestamp(),
         "updatedAt" to FieldValue.serverTimestamp()
       )
       db.collection("licenses").document(normalized).set(payload).await()
-      logAuditEvent("LICENSE_CREATED", "Issued license $normalized (${tier.displayName})", "NORMAL")
+      logAuditEvent("LICENSE_CREATED", "Issued 1-device license $normalized (${tier.displayName}, expires $expiryDate)", "NORMAL")
       Result.success(normalized)
     } catch (e: CancellationException) {
       throw e
@@ -333,6 +414,21 @@ class FirestoreRepository private constructor(
       throw e
     } catch (e: Exception) {
       handleFirestoreError(e, OperationType.UPDATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun deleteManagedLicense(code: String): Result<Unit> {
+    val docPath = "licenses/$code"
+    return try {
+      requireUserId()
+      db.collection("licenses").document(code).delete().await()
+      logAuditEvent("LICENSE_DELETED", "Deleted license $code", "WARNING")
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.DELETE, docPath)
       Result.failure(e)
     }
   }
@@ -689,27 +785,39 @@ class FirestoreRepository private constructor(
 
   private fun parseUserProfile(doc: DocumentSnapshot, uid: String): LicenseState {
     val data = doc.getData(DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) ?: return LicenseState(userId = uid)
+    val email = (data["email"] as? String ?: currentUserEmail()).trim()
+    val isBootstrapAdmin = email.lowercase() in BOOTSTRAP_ADMIN_EMAILS
+    val rawRole = data["role"] as? String ?: "user"
+    val role = if (isBootstrapAdmin || rawRole == "admin") "admin" else rawRole
     val rawTier = data["tier"] as? String ?: LicenseTier.FREE.name
-    val tier = enumValues<LicenseTier>().firstOrNull { it.name == rawTier } ?: LicenseTier.FREE
+    val parsedTier = enumValues<LicenseTier>().firstOrNull { it.name == rawTier } ?: LicenseTier.FREE
+    val tier = if (role == "admin") LicenseTier.STUDIO_ENTERPRISE else parsedTier
     val rawPerms = (data["permissions"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
-    val perms = rawPerms.mapNotNull { code ->
+    val parsedPerms = rawPerms.mapNotNull { code ->
       enumValues<FeaturePermission>().firstOrNull { it.name == code || it.code == code }
     }.toSet()
+    val perms = when {
+      role == "admin" -> FeaturePermission.entries.toSet()
+      parsedPerms.isEmpty() -> LicenseState.DEFAULT_FREE_PERMISSIONS
+      else -> parsedPerms + FeaturePermission.AI_CODE_BRIDGE
+    }
     return LicenseState(
       userId = uid,
       displayName = data["displayName"] as? String ?: currentUserDisplayName(),
-      role = data["role"] as? String ?: "user",
+      role = role,
       licenseKey = data["licenseKey"] as? String ?: "",
       tier = tier,
       isActive = data["active"] as? Boolean ?: true,
-      isSuspended = data["suspended"] as? Boolean ?: false,
-      ownerEmail = data["email"] as? String ?: currentUserEmail(),
+      isSuspended = if (role == "admin") false else (data["suspended"] as? Boolean ?: false),
+      ownerEmail = email,
       expiryDate = data["expiryDate"] as? String ?: "2099-12-31",
       activeDevices = 1,
-      maxDevices = (data["maxDevices"] as? Number)?.toInt() ?: 2,
+      maxDevices = (data["maxDevices"] as? Number)?.toInt() ?: 1,
+      assignedDeviceId = data["assignedDeviceId"] as? String ?: "",
       activePermissions = perms,
       exportCountMonth = (data["exportCountMonth"] as? Number)?.toInt() ?: 0,
-      exportMonthlyLimit = (data["exportMonthlyLimit"] as? Number)?.toInt() ?: 10
+      exportMonthlyLimit = if (role == "admin") maxOf((data["exportMonthlyLimit"] as? Number)?.toInt() ?: 10000, 10000)
+      else ((data["exportMonthlyLimit"] as? Number)?.toInt() ?: 10)
     )
   }
 

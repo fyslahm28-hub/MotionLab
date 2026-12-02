@@ -1,5 +1,8 @@
 package com.example.motionlab.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,7 +22,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -30,8 +35,59 @@ import com.example.motionlab.viewmodel.DeveloperViewModel
 import com.example.motionlab.viewmodel.MotionLabViewModel
 import com.example.motionlab.viewmodel.ScreenDestination
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
+
+private enum class DurationUnit(val label: String) {
+  DAYS("Days (দিন)"),
+  WEEKS("Weeks (সপ্তাহ)"),
+  MONTHS("Months (মাস)"),
+  YEARS("Years (বছর)")
+}
+
+private data class DurationPreset(
+  val label: String,
+  val amount: Int,
+  val unit: DurationUnit
+)
+
+private val LICENSE_DURATION_PRESETS = listOf(
+  DurationPreset("1 Day", 1, DurationUnit.DAYS),
+  DurationPreset("7 Days (1W)", 1, DurationUnit.WEEKS),
+  DurationPreset("15 Days", 15, DurationUnit.DAYS),
+  DurationPreset("30 Days (1M)", 1, DurationUnit.MONTHS),
+  DurationPreset("60 Days", 60, DurationUnit.DAYS),
+  DurationPreset("100 Days", 100, DurationUnit.DAYS),
+  DurationPreset("6 Months", 6, DurationUnit.MONTHS),
+  DurationPreset("1 Year", 1, DurationUnit.YEARS),
+  DurationPreset("2 Years", 2, DurationUnit.YEARS),
+  DurationPreset("5 Years", 5, DurationUnit.YEARS)
+)
+
+private fun computeExpiryDateString(amount: Int, unit: DurationUnit): String {
+  val safeAmount = amount.coerceIn(1, 3650)
+  val cal = Calendar.getInstance()
+  when (unit) {
+    DurationUnit.DAYS -> cal.add(Calendar.DAY_OF_YEAR, safeAmount)
+    DurationUnit.WEEKS -> cal.add(Calendar.DAY_OF_YEAR, safeAmount * 7)
+    DurationUnit.MONTHS -> cal.add(Calendar.MONTH, safeAmount)
+    DurationUnit.YEARS -> cal.add(Calendar.YEAR, safeAmount)
+  }
+  val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+  return fmt.format(cal.time)
+}
+
+private fun generateRandomLicenseCode(tier: LicenseTier): String {
+  val prefix = when (tier) {
+    LicenseTier.STUDIO_ENTERPRISE -> "MLAB-ENT"
+    LicenseTier.PRO_CREATOR -> "MLAB-PRO"
+    LicenseTier.FREE -> "MLAB-STD"
+  }
+  val token = UUID.randomUUID().toString().uppercase(Locale.US).replace("-", "")
+  return "$prefix-${token.substring(0, 4)}-${token.substring(4, 8)}"
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -40,16 +96,41 @@ fun AdminLicenseScreen(
   devViewModel: DeveloperViewModel,
   onDisconnectGoogle: () -> Unit
 ) {
+  val context = LocalContext.current
   val googleSession by viewModel.googleAuthManager.session.collectAsState()
   val licenseState by viewModel.licenseState.collectAsState()
   val managedLicenses by viewModel.managedLicenses.collectAsState()
   val auditLogs by viewModel.auditLogs.collectAsState()
   val providers = remember { viewModel.licenseService.getHonestProviderStatuses() }
 
+  // Strictly true ONLY when logged in with an Admin Google account
+  val isAdminLoggedIn = remember(googleSession.isConnected, googleSession.email, licenseState.isAdmin) {
+    googleSession.isConnected && (
+      licenseState.isAdmin ||
+        googleSession.email.trim().lowercase() in LicenseState.BOOTSTRAP_ADMIN_EMAILS
+      )
+  }
+
   var licenseKeyInput by remember { mutableStateOf("") }
-  var newKeyCode by remember { mutableStateOf("") }
   var newKeyTier by remember { mutableStateOf(LicenseTier.PRO_CREATOR) }
-  var newKeyQuota by remember { mutableStateOf("100") }
+  var newKeyCode by remember { mutableStateOf(generateRandomLicenseCode(LicenseTier.PRO_CREATOR)) }
+  var newKeyQuota by remember { mutableStateOf("500") }
+
+  var durationAmountText by remember { mutableStateOf("30") }
+  var durationUnit by remember { mutableStateOf(DurationUnit.DAYS) }
+  var useCustomDateString by remember { mutableStateOf(false) }
+  var customExpiryDateInput by remember {
+    mutableStateOf(computeExpiryDateString(30, DurationUnit.DAYS))
+  }
+
+  val calculatedExpiryDate = remember(durationAmountText, durationUnit, useCustomDateString, customExpiryDateInput) {
+    if (useCustomDateString && customExpiryDateInput.matches(Regex("^\\d{4}-\\d{2}-\\d{2}$"))) {
+      customExpiryDateInput
+    } else {
+      val amt = durationAmountText.toIntOrNull()?.coerceIn(1, 3650) ?: 30
+      computeExpiryDateString(amt, durationUnit)
+    }
+  }
 
   val timeFmt = remember { SimpleDateFormat("MMM dd HH:mm", Locale.US) }
 
@@ -59,14 +140,42 @@ fun AdminLicenseScreen(
     containerColor = MotionLabBackground,
     topBar = {
       TopAppBar(
-        title = { Text("Settings, Account & Control", color = MotionLabTextMain, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+        title = {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+              "Settings, Account & Control",
+              color = MotionLabTextMain,
+              fontWeight = FontWeight.Bold,
+              fontSize = 16.sp
+            )
+            if (isAdminLoggedIn) {
+              Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = MotionLabAccent.copy(alpha = 0.2f)
+              ) {
+                Text(
+                  text = "ADMIN",
+                  color = MotionLabAccent,
+                  fontSize = 10.sp,
+                  fontWeight = FontWeight.ExtraBold,
+                  modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+              }
+            }
+          }
+        },
         actions = {
           if (googleSession.isConnected) {
             TextButton(
               onClick = onDisconnectGoogle,
               modifier = Modifier.testTag("sign_out_button")
             ) {
-              Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = "Disconnect Google", tint = MotionLabError, modifier = Modifier.size(18.dp))
+              Icon(
+                Icons.AutoMirrored.Filled.Logout,
+                contentDescription = "Disconnect Google",
+                tint = MotionLabError,
+                modifier = Modifier.size(18.dp)
+              )
               Spacer(modifier = Modifier.width(4.dp))
               Text("Disconnect", color = MotionLabError, fontSize = 12.sp)
             }
@@ -121,7 +230,11 @@ fun AdminLicenseScreen(
                 color = if (googleSession.isConnected) MotionLabPrimary.copy(alpha = 0.25f) else MotionLabElevated
               ) {
                 Text(
-                  text = if (googleSession.isConnected) "CONNECTED" else "LOCAL MODE",
+                  text = when {
+                    isAdminLoggedIn -> "ADMIN CONNECTED"
+                    googleSession.isConnected -> "CONNECTED"
+                    else -> "LOCAL MODE"
+                  },
                   color = if (googleSession.isConnected) MotionLabAccent else MotionLabTextSecondary,
                   fontSize = 10.sp,
                   fontWeight = FontWeight.Bold,
@@ -157,25 +270,49 @@ fun AdminLicenseScreen(
               Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("Plan & Role", color = MotionLabTextSecondary, fontSize = 12.sp)
                 Text(
-                  text = if (licenseState.isAdmin) "ADMIN • ${licenseState.tier.displayName}" else licenseState.tier.displayName,
-                  color = if (licenseState.isAdmin) MotionLabAccent else MotionLabGold,
+                  text = if (isAdminLoggedIn) "SUPER ADMIN • UNLIMITED ACCESS" else licenseState.tier.displayName,
+                  color = if (isAdminLoggedIn) MotionLabAccent else MotionLabGold,
                   fontWeight = FontWeight.Bold,
                   fontSize = 12.sp
                 )
               }
               Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("Monthly Exports", color = MotionLabTextSecondary, fontSize = 12.sp)
-                Text("${licenseState.exportCountMonth} / ${licenseState.exportMonthlyLimit}", color = MotionLabTextMain, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                Text(
+                  text = if (isAdminLoggedIn) "${licenseState.exportCountMonth} / UNLIMITED"
+                  else "${licenseState.exportCountMonth} / ${licenseState.exportMonthlyLimit}",
+                  color = MotionLabTextMain,
+                  fontWeight = FontWeight.Bold,
+                  fontSize = 12.sp
+                )
               }
               Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("Active License Key", color = MotionLabTextSecondary, fontSize = 12.sp)
-                Text(licenseState.licenseKey.ifBlank { "None (Free Tier)" }, color = MotionLabAccent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                  text = when {
+                    isAdminLoggedIn -> "ADMIN-MASTER-KEY (All Features)"
+                    licenseState.licenseKey.isNotBlank() -> "${licenseState.licenseKey} (1-Device Locked)"
+                    else -> "None (Standard Free User)"
+                  },
+                  color = MotionLabAccent,
+                  fontSize = 12.sp,
+                  fontWeight = FontWeight.SemiBold
+                )
               }
               Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("Status", color = MotionLabTextSecondary, fontSize = 12.sp)
+                Text("Validity & Status", color = MotionLabTextSecondary, fontSize = 12.sp)
+                val isExpired = !isAdminLoggedIn &&
+                  licenseState.licenseKey.isNotBlank() &&
+                  viewModel.licenseService.isExpired(licenseState.expiryDate)
                 Text(
-                  text = if (licenseState.isSuspended) "SUSPENDED" else "ACTIVE • Expires ${licenseState.expiryDate}",
-                  color = if (licenseState.isSuspended) MotionLabError else MotionLabAccent,
+                  text = when {
+                    isAdminLoggedIn -> "PERMANENT ADMIN ACCESS"
+                    licenseState.isSuspended -> "SUSPENDED"
+                    isExpired -> "EXPIRED (${licenseState.expiryDate}) • Reverted to Standard User"
+                    licenseState.licenseKey.isNotBlank() -> "ACTIVE • Valid until ${licenseState.expiryDate}"
+                    else -> "ACTIVE • Standard Free Tier"
+                  },
+                  color = if (licenseState.isSuspended || isExpired) MotionLabError else MotionLabAccent,
                   fontSize = 12.sp
                 )
               }
@@ -230,7 +367,7 @@ fun AdminLicenseScreen(
               }
             } else {
               Text(
-                text = "Sign in once only when you need Cloud Project Sync, Cloud Version History, or License Verification. Built-in Gemini AI and third-party API keys work independently.",
+                text = "Sign in with Google to enable Cloud Project Sync, License Activation, or Admin Control Panel.",
                 color = MotionLabTextMuted,
                 fontSize = 11.sp,
                 lineHeight = 15.sp
@@ -302,7 +439,7 @@ fun AdminLicenseScreen(
                 fontSize = 15.sp
               )
               Text(
-                text = "Claude Studio, Third-Party Agents, Voice API, MCP & Key Vault",
+                text = "Claude Code-to-Video Studio, Third-Party Agents, Voice API & Permanent Key Vault",
                 color = MotionLabTextSecondary,
                 fontSize = 11.sp
               )
@@ -316,7 +453,7 @@ fun AdminLicenseScreen(
         }
       }
 
-      // 2. Redeem Verified Firestore License Key
+      // 2. Redeem Verified Firestore License Key (For users activating an admin-issued 1-device key)
       item {
         Surface(
           shape = RoundedCornerShape(16.dp),
@@ -326,14 +463,33 @@ fun AdminLicenseScreen(
             .border(1.dp, MotionLabBorder, RoundedCornerShape(16.dp))
         ) {
           Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Activate License Key", color = MotionLabAccent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Text("Activate 1-Device License Key", color = MotionLabAccent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+              Text(
+                text = "Device ID: ${viewModel.getInstallationDeviceId().takeLast(8)}",
+                color = MotionLabTextMuted,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace
+              )
+            }
+            Text(
+              text = "Each license key is bound to 1 device and automatically expires to a standard user after its validity period.",
+              color = MotionLabTextSecondary,
+              fontSize = 11.sp
+            )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
               OutlinedTextField(
                 value = licenseKeyInput,
                 onValueChange = { licenseKeyInput = it },
-                placeholder = { Text("Enter admin-issued key...", fontSize = 12.sp) },
+                placeholder = { Text("Enter admin-issued key (e.g. MLAB-PRO-...)", fontSize = 12.sp) },
                 singleLine = true,
-                modifier = Modifier.weight(1f).testTag("license_key_input")
+                modifier = Modifier
+                  .weight(1f)
+                  .testTag("license_key_input")
               )
               Button(
                 onClick = {
@@ -342,16 +498,382 @@ fun AdminLicenseScreen(
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = MotionLabPrimary),
                 modifier = Modifier.testTag("activate_license_button")
-              ) { Text("Verify") }
+              ) { Text("Activate") }
             }
           }
         }
       }
 
-      // 3. Feature Permissions Status (Editable ONLY by Admins via Firestore)
+      // 3. ADMIN PANEL — Strictly rendered ONLY when logged in with an Admin Gmail account
+      if (isAdminLoggedIn) {
+        item {
+          Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = MotionLabElevated,
+            modifier = Modifier
+              .fillMaxWidth()
+              .border(1.5.dp, MotionLabAccent, RoundedCornerShape(18.dp))
+              .testTag("admin_only_license_panel")
+          ) {
+            Column(
+              modifier = Modifier.padding(16.dp),
+              verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = "Admin License Key Generator & Manager",
+                    color = MotionLabAccent,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 15.sp
+                  )
+                  Text(
+                    text = "Logged in as Admin (${googleSession.email}) • 1 Key = 1 Device • Auto-Expiry Enabled",
+                    color = MotionLabTextSecondary,
+                    fontSize = 11.sp
+                  )
+                }
+                Icon(
+                  imageVector = Icons.Filled.VerifiedUser,
+                  contentDescription = "Admin Verified",
+                  tint = MotionLabAccent,
+                  modifier = Modifier.size(24.dp)
+                )
+              }
+
+              HorizontalDivider(color = MotionLabBorder)
+
+              // License Code + Auto Generate button
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                OutlinedTextField(
+                  value = newKeyCode,
+                  onValueChange = { newKeyCode = it.uppercase(Locale.US) },
+                  label = { Text("License Key Code (Custom or Auto)") },
+                  singleLine = true,
+                  modifier = Modifier
+                    .weight(1f)
+                    .testTag("admin_new_license_code_input")
+                )
+                FilledTonalButton(
+                  onClick = { newKeyCode = generateRandomLicenseCode(newKeyTier) },
+                  shape = RoundedCornerShape(10.dp)
+                ) {
+                  Icon(Icons.Filled.Refresh, contentDescription = "Generate Key", modifier = Modifier.size(16.dp))
+                  Spacer(modifier = Modifier.width(4.dp))
+                  Text("New Key", fontSize = 11.sp)
+                }
+              }
+
+              // Tier selector
+              Text("Select License Plan Tier", color = MotionLabTextMain, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(LicenseTier.PRO_CREATOR, LicenseTier.STUDIO_ENTERPRISE).forEach { t ->
+                  FilterChip(
+                    selected = newKeyTier == t,
+                    onClick = {
+                      newKeyTier = t
+                      if (newKeyCode.startsWith("MLAB-")) {
+                        newKeyCode = generateRandomLicenseCode(t)
+                      }
+                    },
+                    label = { Text(t.displayName, fontSize = 11.sp) }
+                  )
+                }
+              }
+
+              // Validity Duration Presets (1 Day to 100 Days, Weeks, Months, Years)
+              Text(
+                text = "Validity Duration (মেয়াদ নির্ধারণ করুন: ১ দিন - ১০০ দিন / সপ্তাহ / মাস / বছর)",
+                color = MotionLabTextMain,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 12.sp
+              )
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+              ) {
+                LICENSE_DURATION_PRESETS.forEach { preset ->
+                  val isSelected = !useCustomDateString &&
+                    durationAmountText == preset.amount.toString() &&
+                    durationUnit == preset.unit
+                  FilterChip(
+                    selected = isSelected,
+                    onClick = {
+                      useCustomDateString = false
+                      durationAmountText = preset.amount.toString()
+                      durationUnit = preset.unit
+                      customExpiryDateInput = computeExpiryDateString(preset.amount, preset.unit)
+                    },
+                    label = { Text(preset.label, fontSize = 11.sp) }
+                  )
+                }
+              }
+
+              // Custom Duration Amount (1 - 100+ Days / Weeks / Months / Years)
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                OutlinedTextField(
+                  value = durationAmountText,
+                  onValueChange = { raw ->
+                    useCustomDateString = false
+                    durationAmountText = raw.filter { it.isDigit() }.take(4)
+                  },
+                  label = { Text("Custom Duration (1-100+)") },
+                  singleLine = true,
+                  modifier = Modifier.weight(1f)
+                )
+                Column(modifier = Modifier.weight(1.3f)) {
+                  Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                  ) {
+                    DurationUnit.entries.forEach { unit ->
+                      FilterChip(
+                        selected = !useCustomDateString && durationUnit == unit,
+                        onClick = {
+                          useCustomDateString = false
+                          durationUnit = unit
+                        },
+                        label = { Text(unit.label.substringBefore(" "), fontSize = 10.sp) }
+                      )
+                    }
+                  }
+                }
+              }
+
+              // Monthly Export Quota + Calculated Expiry Summary
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                OutlinedTextField(
+                  value = newKeyQuota,
+                  onValueChange = { newKeyQuota = it.filter { ch -> ch.isDigit() }.take(6) },
+                  label = { Text("Monthly Export Quota") },
+                  singleLine = true,
+                  modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                  value = if (useCustomDateString) customExpiryDateInput else calculatedExpiryDate,
+                  onValueChange = {
+                    useCustomDateString = true
+                    customExpiryDateInput = it.take(10)
+                  },
+                  label = { Text("Expiry Date (YYYY-MM-DD)") },
+                  singleLine = true,
+                  modifier = Modifier.weight(1.2f)
+                )
+              }
+
+              Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MotionLabSurface,
+                modifier = Modifier.fillMaxWidth()
+              ) {
+                Row(
+                  modifier = Modifier.padding(10.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                  Icon(
+                    imageVector = Icons.Filled.PhonelinkLock,
+                    contentDescription = null,
+                    tint = MotionLabAccent,
+                    modifier = Modifier.size(18.dp)
+                  )
+                  Text(
+                    text = "Strict 1-Device Lock (maxDevices = 1) • Expires on $calculatedExpiryDate and automatically reverts to a standard user.",
+                    color = MotionLabTextSecondary,
+                    fontSize = 11.sp
+                  )
+                }
+              }
+
+              Button(
+                onClick = {
+                  val codeToIssue = newKeyCode.trim().ifBlank { generateRandomLicenseCode(newKeyTier) }
+                  viewModel.adminCreateLicense(
+                    code = codeToIssue,
+                    tier = newKeyTier,
+                    maxDevices = 1,
+                    exportMonthlyLimit = newKeyQuota.toIntOrNull() ?: 500,
+                    expiryDate = calculatedExpiryDate
+                  )
+                  newKeyCode = generateRandomLicenseCode(newKeyTier)
+                },
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .testTag("admin_issue_license_button"),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = MotionLabPrimary, contentColor = Color.White)
+              ) {
+                Icon(Icons.Filled.VpnKey, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                  text = "Create 1-Device License Key (Valid until $calculatedExpiryDate)",
+                  fontWeight = FontWeight.Bold,
+                  fontSize = 12.sp
+                )
+              }
+
+              // Issued Licenses List
+              if (managedLicenses.isNotEmpty()) {
+                HorizontalDivider(color = MotionLabBorder)
+                Text(
+                  text = "Issued License Keys (${managedLicenses.size})",
+                  color = MotionLabTextMain,
+                  fontWeight = FontWeight.Bold,
+                  fontSize = 13.sp
+                )
+                managedLicenses.forEach { lic ->
+                  val isLicExpired = viewModel.licenseService.isExpired(lic.expiryDate)
+                  Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MotionLabSurface,
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .border(
+                        1.dp,
+                        when {
+                          !lic.active || isLicExpired -> MotionLabError.copy(alpha = 0.4f)
+                          lic.assignedUserId.isNotBlank() -> MotionLabAccent.copy(alpha = 0.4f)
+                          else -> MotionLabBorder
+                        },
+                        RoundedCornerShape(12.dp)
+                      )
+                  ) {
+                    Column(
+                      modifier = Modifier.padding(12.dp),
+                      verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                      Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                      ) {
+                        Row(
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                          Text(
+                            text = lic.code,
+                            color = MotionLabTextMain,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            fontFamily = FontFamily.Monospace
+                          )
+                          IconButton(
+                            onClick = {
+                              val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                              clipboard?.setPrimaryClip(ClipData.newPlainText("License Key", lic.code))
+                              viewModel.showSnackbar("Copied license key: ${lic.code}")
+                            },
+                            modifier = Modifier.size(28.dp)
+                          ) {
+                            Icon(
+                              Icons.Filled.ContentCopy,
+                              contentDescription = "Copy License Key",
+                              tint = MotionLabAccent,
+                              modifier = Modifier.size(15.dp)
+                            )
+                          }
+                        }
+
+                        Surface(
+                          shape = RoundedCornerShape(6.dp),
+                          color = when {
+                            !lic.active -> MotionLabError.copy(alpha = 0.2f)
+                            isLicExpired -> MotionLabWarning.copy(alpha = 0.2f)
+                            else -> MotionLabPrimary.copy(alpha = 0.25f)
+                          }
+                        ) {
+                          Text(
+                            text = when {
+                              !lic.active -> "REVOKED"
+                              isLicExpired -> "EXPIRED"
+                              else -> "ACTIVE"
+                            },
+                            color = when {
+                              !lic.active -> MotionLabError
+                              isLicExpired -> MotionLabWarning
+                              else -> MotionLabAccent
+                            },
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                          )
+                        }
+                      }
+
+                      Text(
+                        text = "${lic.resolvedTier().displayName} • Expires: ${lic.expiryDate} • Max 1 Device",
+                        color = MotionLabTextSecondary,
+                        fontSize = 11.sp
+                      )
+                      Text(
+                        text = if (lic.assignedEmail.isNotBlank()) {
+                          "Bound User: ${lic.assignedEmail} • Device: ${lic.assignedDeviceId.ifBlank { "1/1 Bound" }}"
+                        } else {
+                          "Unclaimed (0/1 Device Bound)"
+                        },
+                        color = if (lic.assignedEmail.isNotBlank()) MotionLabAccent else MotionLabTextMuted,
+                        fontSize = 11.sp
+                      )
+
+                      Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                      ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                          Text(
+                            text = if (lic.active) "Key Enabled" else "Key Disabled",
+                            color = MotionLabTextSecondary,
+                            fontSize = 11.sp
+                          )
+                          Switch(
+                            checked = lic.active,
+                            onCheckedChange = { viewModel.adminToggleLicense(lic.code, it) }
+                          )
+                        }
+                        IconButton(
+                          onClick = { viewModel.adminDeleteLicense(lic.code) }
+                        ) {
+                          Icon(
+                            imageVector = Icons.Filled.Delete,
+                            contentDescription = "Delete License Key",
+                            tint = MotionLabError,
+                            modifier = Modifier.size(18.dp)
+                          )
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // 4. Feature Permissions Status (Admin override toggles shown ONLY when isAdminLoggedIn)
       item {
         Text(
-          text = if (licenseState.isAdmin) "Feature Permissions (Admin Override)" else "Active Feature Permissions",
+          text = if (isAdminLoggedIn) "Feature Permissions (Admin Full Access & Override)" else "Active Feature Permissions",
           color = MotionLabTextMain,
           fontWeight = FontWeight.Bold,
           fontSize = 14.sp
@@ -359,7 +881,7 @@ fun AdminLicenseScreen(
       }
 
       items(FeaturePermission.entries) { perm ->
-        val enabled = viewModel.licenseService.hasPermission(licenseState, perm)
+        val enabled = isAdminLoggedIn || viewModel.licenseService.hasPermission(licenseState, perm)
         Surface(
           shape = RoundedCornerShape(12.dp),
           color = MotionLabSurface,
@@ -375,97 +897,26 @@ fun AdminLicenseScreen(
               Text(perm.title, color = MotionLabTextMain, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
               Text(perm.description, color = MotionLabTextMuted, fontSize = 11.sp)
             }
-            if (licenseState.isAdmin) {
-              Switch(
-                checked = perm in licenseState.activePermissions,
-                onCheckedChange = { viewModel.adminToggleOwnPermission(perm) },
-                colors = SwitchDefaults.colors(checkedThumbColor = MotionLabAccent, checkedTrackColor = MotionLabPrimary)
-              )
+            if (isAdminLoggedIn) {
+              Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MotionLabPrimary.copy(alpha = 0.25f)
+              ) {
+                Text(
+                  text = "ADMIN UNLOCKED",
+                  color = MotionLabAccent,
+                  fontWeight = FontWeight.Bold,
+                  fontSize = 10.sp,
+                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+              }
             } else {
               Text(
-                text = if (enabled) "ENABLED" else "LOCKED",
+                text = if (enabled) "ENABLED" else "PRO LICENSE REQUIRED",
                 color = if (enabled) MotionLabAccent else MotionLabTextMuted,
                 fontWeight = FontWeight.Bold,
                 fontSize = 11.sp
               )
-            }
-          }
-        }
-      }
-
-      // 4. Admin-Only License Issuance Console
-      if (licenseState.isAdmin) {
-        item {
-          Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = MotionLabElevated,
-            modifier = Modifier
-              .fillMaxWidth()
-              .border(1.dp, MotionLabAccent.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
-          ) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-              Text("Admin License Issuer (Firestore /licenses)", color = MotionLabAccent, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-              OutlinedTextField(
-                value = newKeyCode,
-                onValueChange = { newKeyCode = it },
-                label = { Text("License Code") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-              )
-              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                LicenseTier.entries.forEach { t ->
-                  FilterChip(
-                    selected = newKeyTier == t,
-                    onClick = { newKeyTier = t },
-                    label = { Text(t.displayName.substringBefore(" "), fontSize = 11.sp) }
-                  )
-                }
-              }
-              OutlinedTextField(
-                value = newKeyQuota,
-                onValueChange = { newKeyQuota = it.filter { ch -> ch.isDigit() } },
-                label = { Text("Monthly Export Limit") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-              )
-              Button(
-                onClick = {
-                  viewModel.adminCreateLicense(
-                    code = newKeyCode,
-                    tier = newKeyTier,
-                    maxDevices = 3,
-                    exportMonthlyLimit = newKeyQuota.toIntOrNull() ?: 100,
-                    expiryDate = "2028-12-31"
-                  )
-                },
-                modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.buttonColors(containerColor = MotionLabPrimary)
-              ) { Text("Issue Verified License Key") }
-
-              if (managedLicenses.isNotEmpty()) {
-                HorizontalDivider(color = MotionLabBorder)
-                Text("Issued Licenses (${managedLicenses.size})", color = MotionLabTextMain, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                managedLicenses.forEach { lic ->
-                  Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                  ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                      Text(lic.code, color = MotionLabTextMain, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                      Text(
-                        "${lic.resolvedTier().displayName} • ${if (lic.assignedEmail.isNotBlank()) "Claimed by ${lic.assignedEmail}" else "Unassigned"}",
-                        color = MotionLabTextMuted,
-                        fontSize = 10.sp
-                      )
-                    }
-                    Switch(
-                      checked = lic.active,
-                      onCheckedChange = { viewModel.adminToggleLicense(lic.code, it) }
-                    )
-                  }
-                }
-              }
             }
           }
         }
@@ -512,28 +963,30 @@ fun AdminLicenseScreen(
         }
       }
 
-      // 6. Immutable Firestore Audit Log Feed
-      item {
-        Text("Cloud Audit Logs (${auditLogs.size})", color = MotionLabTextMain, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-      }
-
-      if (auditLogs.isEmpty()) {
+      // 6. Immutable Firestore Audit Log Feed (Shown to Admin)
+      if (isAdminLoggedIn) {
         item {
-          Text("No audit events logged yet.", color = MotionLabTextMuted, fontSize = 12.sp)
+          Text("Admin Cloud Audit Logs (${auditLogs.size})", color = MotionLabTextMain, fontWeight = FontWeight.Bold, fontSize = 14.sp)
         }
-      } else {
-        items(auditLogs.take(20), key = { it.id }) { log ->
-          Surface(
-            shape = RoundedCornerShape(10.dp),
-            color = MotionLabSurface,
-            modifier = Modifier.fillMaxWidth()
-          ) {
-            Column(modifier = Modifier.padding(10.dp)) {
-              Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(log.eventType, color = MotionLabAccent, fontWeight = FontWeight.Bold, fontSize = 11.sp)
-                Text(timeFmt.format(Date(log.timestamp)), color = MotionLabTextMuted, fontSize = 10.sp)
+
+        if (auditLogs.isEmpty()) {
+          item {
+            Text("No audit events logged yet.", color = MotionLabTextMuted, fontSize = 12.sp)
+          }
+        } else {
+          items(auditLogs.take(20), key = { it.id }) { log ->
+            Surface(
+              shape = RoundedCornerShape(10.dp),
+              color = MotionLabSurface,
+              modifier = Modifier.fillMaxWidth()
+            ) {
+              Column(modifier = Modifier.padding(10.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                  Text(log.eventType, color = MotionLabAccent, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                  Text(timeFmt.format(Date(log.timestamp)), color = MotionLabTextMuted, fontSize = 10.sp)
+                }
+                Text(log.description, color = MotionLabTextMain, fontSize = 12.sp)
               }
-              Text(log.description, color = MotionLabTextMain, fontSize = 12.sp)
             }
           }
         }

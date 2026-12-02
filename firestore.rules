@@ -20,7 +20,7 @@ service cloud.firestore {
 
     function isBootstrapAdmin() {
       return isAuthenticated()
-        && request.auth.token.email == 'fyslahm28@gmail.com'
+        && request.auth.token.email in ['foysalahamad102@gmail.com', 'fyslahm28@gmail.com']
         && request.auth.token.email_verified == true;
     }
 
@@ -75,7 +75,7 @@ service cloud.firestore {
     function isValidUserProfile(data, userId) {
       return data.keys().hasOnly([
           'userId', 'email', 'displayName', 'photoUrl', 'role', 'tier',
-          'active', 'suspended', 'licenseKey', 'maxDevices',
+          'active', 'suspended', 'licenseKey', 'maxDevices', 'assignedDeviceId',
           'exportCountMonth', 'exportMonthlyLimit', 'expiryDate',
           'permissions', 'createdAt', 'updatedAt'
         ])
@@ -89,6 +89,7 @@ service cloud.firestore {
         && data.email is string && data.email.size() >= 1 && data.email.size() <= 254
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
         && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 1000))
+        && (!('assignedDeviceId' in data) || (data.assignedDeviceId is string && data.assignedDeviceId.size() <= 128))
         && data.role is string && data.role in ['user', 'admin']
         && isValidTier(data.tier)
         && data.active is bool
@@ -215,7 +216,7 @@ service cloud.firestore {
       return data.keys().hasOnly([
           'code', 'tier', 'active', 'maxDevices', 'exportMonthlyLimit',
           'expiryDate', 'permissions', 'assignedUserId', 'assignedEmail',
-          'createdBy', 'createdAt', 'updatedAt'
+          'assignedDeviceId', 'createdBy', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasAll([
           'code', 'tier', 'active', 'maxDevices', 'exportMonthlyLimit',
@@ -232,6 +233,7 @@ service cloud.firestore {
         && isValidPermissionsList(data.permissions)
         && data.assignedUserId is string && data.assignedUserId.size() <= 128
         && data.assignedEmail is string && data.assignedEmail.size() <= 254
+        && (!('assignedDeviceId' in data) || (data.assignedDeviceId is string && data.assignedDeviceId.size() <= 128))
         && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
         && isValidTimestamp(data.createdAt)
         && isValidTimestamp(data.updatedAt);
@@ -276,7 +278,7 @@ service cloud.firestore {
     function isValidOwnerLicenseClaim(userId) {
       let lic = get(/databases/$(database)/documents/licenses/$(incoming().licenseKey)).data;
       return incoming().diff(existing()).affectedKeys().hasOnly([
-          'licenseKey', 'tier', 'maxDevices', 'exportMonthlyLimit',
+          'licenseKey', 'tier', 'maxDevices', 'assignedDeviceId', 'exportMonthlyLimit',
           'expiryDate', 'permissions', 'active', 'updatedAt'
         ])
         && incoming().licenseKey is string && incoming().licenseKey.size() >= 4 && incoming().licenseKey.size() <= 64
@@ -289,6 +291,19 @@ service cloud.firestore {
         && incoming().expiryDate == lic.expiryDate
         && incoming().permissions == lic.permissions
         && incoming().active == true
+        && incoming().role == existing().role
+        && incoming().suspended == existing().suspended;
+    }
+
+    function isValidOwnerExpiryRevert() {
+      return incoming().diff(existing()).affectedKeys().hasOnly([
+          'licenseKey', 'tier', 'maxDevices', 'assignedDeviceId', 'exportMonthlyLimit',
+          'expiryDate', 'permissions', 'updatedAt'
+        ])
+        && incoming().licenseKey == ''
+        && incoming().tier == 'FREE'
+        && incoming().maxDevices <= 2
+        && incoming().exportMonthlyLimit <= 25
         && incoming().role == existing().role
         && incoming().suspended == existing().suspended;
     }
@@ -345,6 +360,7 @@ service cloud.firestore {
                 && incoming().tier == existing().tier
               )
               || isValidOwnerLicenseClaim(userId)
+              || isValidOwnerExpiryRevert()
             )
           )
         );
@@ -431,8 +447,9 @@ service cloud.firestore {
           || (
             isAuthenticated()
             && existing().active == true
-            && existing().assignedUserId == ''
-            && incoming().diff(existing()).affectedKeys().hasOnly(['assignedUserId', 'assignedEmail', 'updatedAt'])
+            && (existing().assignedUserId == '' || existing().assignedUserId == request.auth.uid)
+            && (!('assignedDeviceId' in existing()) || existing().assignedDeviceId == '' || existing().assignedDeviceId == incoming().assignedDeviceId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['assignedUserId', 'assignedEmail', 'assignedDeviceId', 'updatedAt'])
             && incoming().assignedUserId == request.auth.uid
             && incoming().assignedEmail == (request.auth.token.email != null ? request.auth.token.email : '')
           )

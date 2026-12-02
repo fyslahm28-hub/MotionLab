@@ -32,17 +32,32 @@ data class LicenseState(
   val ownerEmail: String = "",
   val expiryDate: String = "2099-12-31",
   val activeDevices: Int = 1,
-  val maxDevices: Int = 2,
+  val maxDevices: Int = 1,
+  val assignedDeviceId: String = "",
   val activePermissions: Set<FeaturePermission> = setOf(
     FeaturePermission.AI_VIDEO_CREATION,
     FeaturePermission.VOICE_CLONING,
-    FeaturePermission.SRT_STUDIO
+    FeaturePermission.SRT_STUDIO,
+    FeaturePermission.AI_CODE_BRIDGE
   ),
   val exportCountMonth: Int = 0,
   val exportMonthlyLimit: Int = 10
 ) {
+  companion object {
+    val BOOTSTRAP_ADMIN_EMAILS = setOf(
+      "foysalahamad102@gmail.com",
+      "fyslahm28@gmail.com"
+    )
+    val DEFAULT_FREE_PERMISSIONS = setOf(
+      FeaturePermission.AI_VIDEO_CREATION,
+      FeaturePermission.VOICE_CLONING,
+      FeaturePermission.SRT_STUDIO,
+      FeaturePermission.AI_CODE_BRIDGE
+    )
+  }
+
   val isAdmin: Boolean
-    get() = role == "admin"
+    get() = role == "admin" || ownerEmail.trim().lowercase() in BOOTSTRAP_ADMIN_EMAILS
 }
 
 @Keep
@@ -52,12 +67,13 @@ data class ManagedLicenseRecord(
   val code: String = "",
   val tier: String = LicenseTier.PRO_CREATOR.name,
   val active: Boolean = true,
-  val maxDevices: Int = 3,
+  val maxDevices: Int = 1,
   val exportMonthlyLimit: Int = 100,
   val expiryDate: String = "2028-12-31",
   val permissions: List<String> = emptyList(),
   val assignedUserId: String = "",
   val assignedEmail: String = "",
+  val assignedDeviceId: String = "",
   val createdBy: String = "",
   @ServerTimestamp val createdAt: Timestamp? = null,
   @ServerTimestamp val updatedAt: Timestamp? = null
