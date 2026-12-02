@@ -1,6 +1,8 @@
 name: Build MOTIONLAB AI Android APK
 
 on:
+  push:
+  pull_request:
   workflow_dispatch:
     inputs:
       build_type:
@@ -28,7 +30,7 @@ concurrency:
 
 jobs:
   build:
-    name: Android Build (${{ inputs.build_type || 'debug_apk' }})
+    name: Android Build (${{ github.event_name == 'workflow_dispatch' && inputs.build_type || 'debug_apk' }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -68,7 +70,7 @@ jobs:
           fi
 
       - name: Prepare debug keystore for installable Debug APK
-        if: ${{ inputs.build_type == 'debug_apk' || inputs.build_type == 'all' || inputs.build_type == '' }}
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_type == 'debug_apk' || inputs.build_type == 'all' || inputs.build_type == '' }}
         run: |
           if [ -f "debug.keystore.base64" ]; then
             base64 -d debug.keystore.base64 > debug.keystore
@@ -87,18 +89,18 @@ jobs:
           fi
 
       - name: Run unit tests (optional)
-        if: ${{ inputs.run_tests == true }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_tests == true }}
         run: gradle :app:testDebugUnitTest --no-daemon
 
       - name: Build Debug APK
-        if: ${{ inputs.build_type == 'debug_apk' || inputs.build_type == 'all' || inputs.build_type == '' }}
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_type == 'debug_apk' || inputs.build_type == 'all' || inputs.build_type == '' }}
         run: |
           gradle :app:assembleDebug --no-daemon
           mkdir -p dist-artifacts
           cp app/build/outputs/apk/debug/app-debug.apk dist-artifacts/MOTIONLAB-AI-debug.apk
 
       - name: Prepare Release Keystore from GitHub Secrets
-        if: ${{ inputs.build_type == 'release_apk' || inputs.build_type == 'release_aab' || inputs.build_type == 'all' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.build_type == 'release_apk' || inputs.build_type == 'release_aab' || inputs.build_type == 'all') }}
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
@@ -111,7 +113,7 @@ jobs:
           echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "${RUNNER_TEMP}/my-upload-key.jks"
 
       - name: Build Signed Release APK
-        if: ${{ inputs.build_type == 'release_apk' || inputs.build_type == 'all' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.build_type == 'release_apk' || inputs.build_type == 'all') }}
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
@@ -122,7 +124,7 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk dist-artifacts/MOTIONLAB-AI-release.apk
 
       - name: Build Signed Release AAB
-        if: ${{ inputs.build_type == 'release_aab' || inputs.build_type == 'all' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.build_type == 'release_aab' || inputs.build_type == 'all') }}
         env:
           KEYSTORE_PATH: ${{ runner.temp }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
@@ -137,7 +139,7 @@ jobs:
         run: rm -f "${RUNNER_TEMP}/my-upload-key.jks"
 
       - name: Upload Debug APK artifact
-        if: ${{ (inputs.build_type == 'debug_apk' || inputs.build_type == 'all' || inputs.build_type == '') && success() }}
+        if: ${{ (github.event_name != 'workflow_dispatch' || inputs.build_type == 'debug_apk' || inputs.build_type == 'all' || inputs.build_type == '') && success() }}
         uses: actions/upload-artifact@v4
         with:
           name: MOTIONLAB-AI-debug-apk
@@ -146,7 +148,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Release APK artifact
-        if: ${{ (inputs.build_type == 'release_apk' || inputs.build_type == 'all') && success() }}
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.build_type == 'release_apk' || inputs.build_type == 'all') && success() }}
         uses: actions/upload-artifact@v4
         with:
           name: MOTIONLAB-AI-release-apk
@@ -155,7 +157,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Release AAB artifact
-        if: ${{ (inputs.build_type == 'release_aab' || inputs.build_type == 'all') && success() }}
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.build_type == 'release_aab' || inputs.build_type == 'all') && success() }}
         uses: actions/upload-artifact@v4
         with:
           name: MOTIONLAB-AI-release-aab
