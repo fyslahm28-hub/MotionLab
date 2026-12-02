@@ -123,12 +123,27 @@ class ExternalLlmClient(
         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
           val elapsed = System.currentTimeMillis() - started
           val body = resp.body?.string().orEmpty()
+          val contentType = resp.header("Content-Type").orEmpty().lowercase()
+          val trimmedBody = body.trim()
           if (resp.isSuccessful) {
+            val isHtmlOrNonJson = contentType.contains("text/html") ||
+              trimmedBody.startsWith("<!doctype", ignoreCase = true) ||
+              trimmedBody.startsWith("<html", ignoreCase = true) ||
+              (trimmedBody.isNotEmpty() && !trimmedBody.startsWith("{") && !trimmedBody.startsWith("["))
+            if (isHtmlOrNonJson) {
+              return@withContext ProviderTestResult(
+                success = false,
+                httpStatus = resp.code,
+                latencyMs = elapsed,
+                discoveredModels = emptyList(),
+                message = "Endpoint returned HTML/non-JSON instead of an API response. Verify the OpenAI-compatible base URL (for example https://freemodel.in/v1)."
+              )
+            }
             val models = parseModelIdsFromResponse(body, provider.protocol)
             val msg = if (models.isNotEmpty()) {
-              "Connected (HTTP ${resp.code}) • Discovered ${models.size} models"
+              "Connected (HTTP ${resp.code}) • Discovered ${models.size} models from /v1/models"
             } else {
-              "Connected (HTTP ${resp.code}) • Endpoint returned no model list; register models manually."
+              "Connected (HTTP ${resp.code}) • /v1/models returned no models; register a model manually if supported."
             }
             ProviderTestResult(
               success = true,
@@ -136,7 +151,7 @@ class ExternalLlmClient(
               latencyMs = elapsed,
               discoveredModels = models,
               message = msg,
-              usageNote = if (provider.isBillable) "External billable API • usage billed by provider" else "Local/free endpoint"
+              usageNote = if (provider.isBillable) "External billable API • usage billed by provider" else "OpenAI-compatible endpoint • ${models.size} live models"
             )
           } else {
             val safeErr = EndpointSecurityValidator.redactSecrets(extractHttpErrorMessage(body, resp.code), listOf(secret))
@@ -342,17 +357,39 @@ class ExternalLlmClient(
     }
   }
 
+  suspend fun runRealChatHealthCheck(
+    provider: ExternalAiProvider,
+    modelId: String
+  ): ChatCompletionResult {
+    return sendChatCompletion(
+      provider = provider,
+      modelId = modelId,
+      systemPrompt = "You are verifying API connectivity. Reply briefly.",
+      messages = listOf("user" to "Reply with OK."),
+      maxTokens = 32
+    )
+  }
+
   fun parseModelIdsFromResponse(body: String, protocol: LlmProtocol): List<String> {
     if (body.isBlank()) return emptyList()
     return try {
-      val root = JSONObject(body)
+      val trimmed = body.trim()
       val out = mutableListOf<String>()
-      val dataArr = root.optJSONArray("data") ?: root.optJSONArray("models")
+      val dataArr = if (trimmed.startsWith("[")) {
+        JSONArray(trimmed)
+      } else {
+        val root = JSONObject(trimmed)
+        root.optJSONArray("data") ?: root.optJSONArray("models")
+      }
       if (dataArr != null) {
-        for (i in 0 until dataArr.length().coerceAtMost(80)) {
+        for (i in 0 until dataArr.length().coerceAtMost(250)) {
           val obj = dataArr.optJSONObject(i)
-          val id = obj?.optString("id")?.takeIf { it.isNotBlank() }
-            ?: obj?.optString("name")?.takeIf { it.isNotBlank() }
+          val id = if (obj != null) {
+            obj.optString("id").takeIf { it.isNotBlank() }
+              ?: obj.optString("name").takeIf { it.isNotBlank() }
+          } else {
+            dataArr.optString(i).takeIf { it.isNotBlank() }
+          }
           if (id != null) out.add(id)
         }
       }

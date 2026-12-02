@@ -326,14 +326,24 @@ class DeveloperViewModel(
     showBanner("Registered manual model '$clean' on ${target.name}")
   }
 
+  fun selectAiProviderModel(providerId: String, modelId: String) {
+    val clean = modelId.trim()
+    if (clean.isBlank()) return
+    val target = _aiProviders.value.firstOrNull { it.id == providerId } ?: return
+    val updated = target.copy(selectedModel = clean, updatedAt = System.currentTimeMillis())
+    _aiProviders.value = _aiProviders.value.map { if (it.id == updated.id) updated else it }
+    viewModelScope.launch {
+      devRepo.saveAiProvider(updated)
+      showBanner("Selected model '$clean' for ${target.name}")
+    }
+  }
+
   fun testAiProviderConnection(providerId: String) {
     val target = _aiProviders.value.firstOrNull { it.id == providerId } ?: return
     viewModelScope.launch {
       _isBusy.value = true
-      _busyLabel.value = "Testing ${target.name}..."
+      _busyLabel.value = "Testing ${target.name} (/v1/models)..."
       val res = llmClient.testConnectionAndDiscoverModels(target)
-      _isBusy.value = false
-      _busyLabel.value = ""
 
       recordDiagnostic(
         source = target.name,
@@ -344,18 +354,123 @@ class DeveloperViewModel(
         summary = res.message
       )
 
+      val discovered = if (res.success && res.discoveredModels.isNotEmpty()) {
+        res.discoveredModels
+      } else if (res.success) {
+        target.discoveredModels
+      } else {
+        target.discoveredModels
+      }
+      val resolvedModel = when {
+        target.selectedModel.isNotBlank() && (discovered.isEmpty() || target.selectedModel in discovered || target.selectedModel in target.manualModels) ->
+          target.selectedModel
+        discovered.isNotEmpty() -> discovered.first()
+        else -> target.selectedModel
+      }
+
+      // For non-billable OpenAI-compatible providers (such as FreeModel), also verify a real chat completion
+      var finalSuccess = res.success
+      var finalMessage = res.message
+      var finalLatency = res.latencyMs
+
+      if (res.success && !target.isBillable && target.protocol != LlmProtocol.FIREBASE_GEMINI && resolvedModel.isNotBlank()) {
+        _busyLabel.value = "Verifying real chat completion (${resolvedModel})..."
+        val chatRes = llmClient.runRealChatHealthCheck(
+          provider = target.copy(discoveredModels = discovered, selectedModel = resolvedModel),
+          modelId = resolvedModel
+        )
+        val (chatEndpoint, _) = llmClient.buildChatRequestPayload(
+          baseUrl = target.baseUrl,
+          protocol = target.protocol,
+          modelId = resolvedModel,
+          systemPrompt = "",
+          messages = listOf("user" to "Reply with OK."),
+          maxTokens = 32
+        )
+        recordDiagnostic(
+          source = "${target.name} Chat Test",
+          endpoint = chatEndpoint,
+          httpStatus = chatRes.httpStatus,
+          latencyMs = chatRes.latencyMs,
+          success = chatRes.success,
+          summary = if (chatRes.success) {
+            "Chat OK ($resolvedModel): ${chatRes.text.take(40)}"
+          } else {
+            chatRes.error ?: "Chat completion failed"
+          }
+        )
+        finalLatency = chatRes.latencyMs
+        if (chatRes.success) {
+          finalMessage = "Connected • ${discovered.size} models discovered • Chat verified ($resolvedModel)"
+        } else {
+          finalSuccess = false
+          finalMessage = "Models discovered (${discovered.size}), but chat completion failed for '$resolvedModel': ${chatRes.error ?: "Unknown error"}"
+        }
+      }
+
+      _isBusy.value = false
+      _busyLabel.value = ""
+
       val updated = target.copy(
-        connectionStatus = if (res.success) ConnectionStatus.CONNECTED else ConnectionStatus.FAILED,
-        discoveredModels = if (res.discoveredModels.isNotEmpty()) res.discoveredModels else target.discoveredModels,
-        selectedModel = target.selectedModel.ifBlank { res.discoveredModels.firstOrNull().orEmpty() },
-        lastLatencyMs = res.latencyMs,
-        lastError = if (res.success) "" else res.message,
+        connectionStatus = if (finalSuccess) ConnectionStatus.CONNECTED else ConnectionStatus.FAILED,
+        discoveredModels = discovered,
+        selectedModel = resolvedModel,
+        lastLatencyMs = finalLatency,
+        lastError = if (finalSuccess) "" else finalMessage,
         usageInfo = res.usageNote.ifBlank { target.usageInfo },
         updatedAt = System.currentTimeMillis()
       )
       _aiProviders.value = _aiProviders.value.map { if (it.id == updated.id) updated else it }
       devRepo.saveAiProvider(updated)
-      showBanner(res.message)
+      showBanner(finalMessage)
+    }
+  }
+
+  fun testAiProviderChat(providerId: String) {
+    val target = _aiProviders.value.firstOrNull { it.id == providerId } ?: return
+    val modelId = target.activeModel
+    if (modelId.isBlank()) {
+      showBanner("No model available on ${target.name}. Tap 'Test & Discover' first to fetch models from /v1/models.")
+      return
+    }
+    viewModelScope.launch {
+      _isBusy.value = true
+      _busyLabel.value = "Running real chat completion on ${target.name} ($modelId)..."
+      val chatRes = llmClient.runRealChatHealthCheck(target, modelId)
+      _isBusy.value = false
+      _busyLabel.value = ""
+
+      val (chatEndpoint, _) = llmClient.buildChatRequestPayload(
+        baseUrl = target.baseUrl,
+        protocol = target.protocol,
+        modelId = modelId,
+        systemPrompt = "",
+        messages = listOf("user" to "Reply with OK."),
+        maxTokens = 32
+      )
+      recordDiagnostic(
+        source = "${target.name} Chat Test",
+        endpoint = chatEndpoint,
+        httpStatus = chatRes.httpStatus,
+        latencyMs = chatRes.latencyMs,
+        success = chatRes.success,
+        summary = if (chatRes.success) "Chat OK ($modelId): ${chatRes.text.take(60)}" else (chatRes.error ?: "Chat completion failed")
+      )
+
+      val msg = if (chatRes.success) {
+        "Chat verified (${target.name} • $modelId • ${chatRes.latencyMs}ms): ${chatRes.text.take(60)}"
+      } else {
+        "Chat test failed (${target.name} • $modelId): ${chatRes.error ?: "Request failed"}"
+      }
+      val updated = target.copy(
+        connectionStatus = if (chatRes.success) ConnectionStatus.CONNECTED else ConnectionStatus.FAILED,
+        lastLatencyMs = chatRes.latencyMs,
+        lastError = if (chatRes.success) "" else (chatRes.error ?: "Chat test failed"),
+        updatedAt = System.currentTimeMillis()
+      )
+      _aiProviders.value = _aiProviders.value.map { if (it.id == updated.id) updated else it }
+      devRepo.saveAiProvider(updated)
+      showBanner(msg)
     }
   }
 
@@ -1064,6 +1179,21 @@ class DeveloperViewModel(
       selectedModel = "llama-3.3-70b-versatile",
       connectionStatus = if (keyVault.hasKey("vault_ai_prov_groq")) ConnectionStatus.UNTESTED else ConnectionStatus.NOT_CONFIGURED,
       usageInfo = "Requires Groq API key • Low-latency inference"
+    ),
+    ExternalAiProvider(
+      id = "prov_freemodel",
+      name = "FreeModel",
+      protocol = LlmProtocol.OPENAI_COMPATIBLE,
+      baseUrl = "https://freemodel.in/v1",
+      authMethod = AuthMethod.BEARER_TOKEN,
+      vaultKeyId = "vault_ai_prov_freemodel",
+      enabled = true,
+      isBillable = false,
+      discoveredModels = emptyList(),
+      manualModels = emptyList(),
+      selectedModel = "",
+      connectionStatus = if (keyVault.hasKey("vault_ai_prov_freemodel")) ConnectionStatus.UNTESTED else ConnectionStatus.NOT_CONFIGURED,
+      usageInfo = "OpenAI-compatible • GET /v1/models & POST /v1/chat/completions (Bearer key)"
     )
   )
 

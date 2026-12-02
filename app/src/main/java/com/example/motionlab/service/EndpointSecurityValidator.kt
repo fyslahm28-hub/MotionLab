@@ -84,7 +84,7 @@ object EndpointSecurityValidator {
       if (path.isBlank()) {
         return UrlValidationResult(
           false,
-          error = "A website URL alone cannot be used as an API endpoint. Include the actual API route path (for example /v1/tts)."
+          error = "A website URL alone cannot be used as an API endpoint. Include the actual API route path (for example /v1 or /v1/chat/completions)."
         )
       }
     }
@@ -121,7 +121,7 @@ object EndpointSecurityValidator {
     secrets.filter { it.length >= 6 }.forEach { secret ->
       safe = safe.replace(secret, "[REDACTED]")
     }
-    safe = safe.replace(Regex("""(sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{8,})"""), "[REDACTED_KEY]")
+    safe = safe.replace(Regex("""(sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{8,}|fm_[A-Za-z0-9_-]{8,})"""), "[REDACTED_KEY]")
     return safe
   }
 }

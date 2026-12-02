@@ -460,4 +460,162 @@ class DeveloperEnvironmentTest {
     assertEquals("API keys must remain intact after Google disconnect", "demo-independent-key-1234", keyVault.getKey("vault_independent_test"))
     keyVault.deleteKey("vault_independent_test")
   }
+
+  @Test
+  fun testFreeModelOpenAiCompatibleDiscoveryAndChatCompletion() = runBlocking {
+    val devVm = com.example.motionlab.viewmodel.DeveloperViewModel(
+      appContext = context,
+      devRepo = com.example.motionlab.data.DeveloperFirestoreRepository(context),
+      coreRepo = com.example.motionlab.data.FirestoreRepository(context),
+      keyVault = keyVault,
+      llmClient = llmClient,
+      voiceClient = voiceClient,
+      mcpClient = mcpClient,
+      orchestrator = orchestrator,
+      codeBridge = codeBridge,
+      qualityInspector = QualityInspectorService(),
+      audioPlayer = AudioPlaybackEngine(),
+      googleAuthManager = com.example.motionlab.firebase.SharedGoogleAuthManager(context, null)
+    )
+
+    // 1. Default FreeModel provider must be OpenAI-compatible with https://freemodel.in/v1, Bearer auth, and NO hardcoded model IDs
+    val defaultFreeModel = devVm.aiProviders.value.firstOrNull { it.id == "prov_freemodel" }
+    assertNotNull("FreeModel must be present in default AI providers", defaultFreeModel)
+    val provider = defaultFreeModel!!
+    assertEquals("FreeModel", provider.name)
+    assertEquals(LlmProtocol.OPENAI_COMPATIBLE, provider.protocol)
+    assertEquals("https://freemodel.in/v1", provider.baseUrl)
+    assertEquals(AuthMethod.BEARER_TOKEN, provider.authMethod)
+    assertEquals("vault_ai_prov_freemodel", provider.vaultKeyId)
+    assertTrue("FreeModel must not hardcode invented discovered models", provider.discoveredModels.isEmpty())
+    assertTrue("FreeModel must not hardcode invented manual models", provider.manualModels.isEmpty())
+    assertEquals("FreeModel selectedModel must stay blank until discovered", "", provider.selectedModel)
+
+    // 2. Existing providers are preserved and FreeModel is strictly NOT in Voice/TTS providers
+    val defaultProviderIds = devVm.aiProviders.value.map { it.id }
+    assertTrue(defaultProviderIds.containsAll(listOf("prov_firebase_gemini", "prov_anthropic", "prov_openai", "prov_openrouter", "prov_groq", "prov_freemodel")))
+    val voiceProviders = devVm.voiceProviders.value
+    assertTrue("FreeModel must never be configured as a Voice/TTS provider", voiceProviders.none {
+      it.name.contains("freemodel", ignoreCase = true) || it.baseUrl.contains("freemodel", ignoreCase = true)
+    })
+
+    // 3. Endpoint resolution matches official OpenAI-compatible FreeModel routes
+    assertEquals(
+      "https://freemodel.in/v1/models",
+      llmClient.resolveModelsEndpoint(provider.baseUrl, provider.protocol)
+    )
+    val (chatUrl, _) = llmClient.buildChatRequestPayload(
+      baseUrl = provider.baseUrl,
+      protocol = provider.protocol,
+      modelId = "discovered-model-id",
+      systemPrompt = "You are concise.",
+      messages = listOf("user" to "Reply with OK."),
+      maxTokens = 32
+    )
+    assertEquals("https://freemodel.in/v1/chat/completions", chatUrl)
+
+    // 4. Secret redaction protects FreeModel fm_ keys
+    val fakeFmKey = "fm_live_9876543210abcdef"
+    val redacted = EndpointSecurityValidator.redactSecrets("Auth error with Bearer $fakeFmKey", listOf(fakeFmKey))
+    assertFalse("Redacted output must never leak fm_ API key", redacted.contains(fakeFmKey))
+    assertTrue(redacted.contains("[REDACTED]"))
+
+    // 5. Store key in encrypted vault & verify real HTTP GET /v1/models + POST /v1/chat/completions flow
+    assertTrue(keyVault.storeKey(provider.vaultKeyId, fakeFmKey, "FreeModel"))
+    var observedModelsAuthHeader: String? = null
+    var observedChatAuthHeader: String? = null
+    var observedChatModel: String? = null
+
+    val jsonMediaType = okhttp3.MediaType.Companion.run { "application/json; charset=utf-8".toMediaType() }
+    val htmlMediaType = okhttp3.MediaType.Companion.run { "text/html; charset=utf-8".toMediaType() }
+
+    val interceptorClient = okhttp3.OkHttpClient.Builder()
+      .addInterceptor { chain ->
+        val req = chain.request()
+        val url = req.url.toString()
+        when {
+          url == "https://freemodel.in/v1/models" && req.method == "GET" -> {
+            observedModelsAuthHeader = req.header("Authorization")
+            val json = """{"object":"list","data":[{"id":"qwen-2.5-72b-instruct","object":"model"},{"id":"llama-3.3-70b-versatile","object":"model"}]}"""
+            okhttp3.Response.Builder()
+              .request(req)
+              .protocol(okhttp3.Protocol.HTTP_1_1)
+              .code(200)
+              .message("OK")
+              .body(okhttp3.ResponseBody.Companion.run { json.toResponseBody(jsonMediaType) })
+              .build()
+          }
+          url == "https://freemodel.in/v1/chat/completions" && req.method == "POST" -> {
+            observedChatAuthHeader = req.header("Authorization")
+            val buffer = okio.Buffer()
+            req.body?.writeTo(buffer)
+            val bodyJson = JSONObject(buffer.readUtf8())
+            observedChatModel = bodyJson.optString("model")
+            val json = """{"id":"chatcmpl-1","choices":[{"index":0,"message":{"role":"assistant","content":"OK"}}],"usage":{"total_tokens":11}}"""
+            okhttp3.Response.Builder()
+              .request(req)
+              .protocol(okhttp3.Protocol.HTTP_1_1)
+              .code(200)
+              .message("OK")
+              .body(okhttp3.ResponseBody.Companion.run { json.toResponseBody(jsonMediaType) })
+              .build()
+          }
+          else -> error("Unexpected request URL: $url")
+        }
+      }
+      .build()
+
+    val wiredLlmClient = ExternalLlmClient(keyVault = keyVault, geminiAi = gemini, httpClient = interceptorClient)
+
+    val discovery = wiredLlmClient.testConnectionAndDiscoverModels(provider)
+    assertTrue("Discovery should succeed on valid JSON /v1/models response", discovery.success)
+    assertEquals(200, discovery.httpStatus)
+    assertEquals("Bearer $fakeFmKey", observedModelsAuthHeader)
+    assertEquals(listOf("qwen-2.5-72b-instruct", "llama-3.3-70b-versatile"), discovery.discoveredModels)
+
+    val firstModel = discovery.discoveredModels.first()
+    val chatCheck = wiredLlmClient.runRealChatHealthCheck(provider.copy(discoveredModels = discovery.discoveredModels, selectedModel = firstModel), firstModel)
+    assertTrue("Chat completion health check should succeed on valid JSON response", chatCheck.success)
+    assertEquals("OK", chatCheck.text)
+    assertEquals("Bearer $fakeFmKey", observedChatAuthHeader)
+    assertEquals(firstModel, observedChatModel)
+
+    // 6. Reject HTML homepage responses and HTTP 401 failures honestly (never claim success)
+    val htmlInterceptorClient = okhttp3.OkHttpClient.Builder()
+      .addInterceptor { chain ->
+        val req = chain.request()
+        okhttp3.Response.Builder()
+          .request(req)
+          .protocol(okhttp3.Protocol.HTTP_1_1)
+          .code(200)
+          .message("OK")
+          .addHeader("Content-Type", "text/html; charset=utf-8")
+          .body(okhttp3.ResponseBody.Companion.run { "<!doctype html><html><body>FreeModel</body></html>".toResponseBody(htmlMediaType) })
+          .build()
+      }
+      .build()
+    val htmlResult = ExternalLlmClient(keyVault = keyVault, geminiAi = gemini, httpClient = htmlInterceptorClient)
+      .testConnectionAndDiscoverModels(provider)
+    assertFalse("HTML 200 response must never be reported as connected", htmlResult.success)
+
+    val unauthorizedClient = okhttp3.OkHttpClient.Builder()
+      .addInterceptor { chain ->
+        val req = chain.request()
+        okhttp3.Response.Builder()
+          .request(req)
+          .protocol(okhttp3.Protocol.HTTP_1_1)
+          .code(401)
+          .message("Unauthorized")
+          .body(okhttp3.ResponseBody.Companion.run { """{"error":{"message":"Invalid API key $fakeFmKey"}}""".toResponseBody(jsonMediaType) })
+          .build()
+      }
+      .build()
+    val unauthorizedResult = ExternalLlmClient(keyVault = keyVault, geminiAi = gemini, httpClient = unauthorizedClient)
+      .testConnectionAndDiscoverModels(provider)
+    assertFalse("HTTP 401 must fail honestly", unauthorizedResult.success)
+    assertEquals(401, unauthorizedResult.httpStatus)
+    assertFalse("Error message must redact secret key", unauthorizedResult.message.contains(fakeFmKey))
+
+    keyVault.deleteKey(provider.vaultKeyId)
+  }
 }

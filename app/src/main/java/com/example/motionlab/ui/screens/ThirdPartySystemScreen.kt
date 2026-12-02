@@ -27,6 +27,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -583,7 +584,26 @@ private fun ThirdPartyProvidersTab(devViewModel: DeveloperViewModel) {
           }
 
           Text("Endpoint: ${p.baseUrl}", color = MotionLabTextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-          Text("Models (${p.allModels.size}): ${p.allModels.take(3).joinToString().ifBlank { "None registered" }}", color = MotionLabTextSecondary, fontSize = 11.sp)
+          Text(
+            text = if (p.allModels.isEmpty()) "Models (0): Tap Test & Discover to fetch from /v1/models"
+            else "Models (${p.allModels.size}) • Active: ${p.activeModel}",
+            color = MotionLabTextSecondary,
+            fontSize = 11.sp
+          )
+          if (p.allModels.isNotEmpty()) {
+            Row(
+              modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+              horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+              p.allModels.take(12).forEach { modelId ->
+                FilterChip(
+                  selected = p.activeModel == modelId,
+                  onClick = { devViewModel.selectAiProviderModel(p.id, modelId) },
+                  label = { Text(modelId, fontSize = 10.sp) }
+                )
+              }
+            }
+          }
           if (p.lastError.isNotBlank()) {
             Text(p.lastError, color = MotionLabError, fontSize = 11.sp)
           }
@@ -593,14 +613,24 @@ private fun ThirdPartyProvidersTab(devViewModel: DeveloperViewModel) {
               onClick = { devViewModel.testAiProviderConnection(p.id) },
               enabled = !isBusy && p.enabled,
               modifier = Modifier.weight(1f),
+              contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
               border = androidx.compose.foundation.BorderStroke(1.dp, MotionLabAccent.copy(alpha = 0.5f))
-            ) { Text("Test & Discover", color = MotionLabAccent, fontSize = 11.sp) }
+            ) { Text("Test & Discover", color = MotionLabAccent, fontSize = 10.sp, maxLines = 1) }
+
+            OutlinedButton(
+              onClick = { devViewModel.testAiProviderChat(p.id) },
+              enabled = !isBusy && p.enabled && p.activeModel.isNotBlank(),
+              modifier = Modifier.weight(0.75f),
+              contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+              border = androidx.compose.foundation.BorderStroke(1.dp, MotionLabPrimary.copy(alpha = 0.7f))
+            ) { Text("Test Chat", color = MotionLabTextMain, fontSize = 10.sp, maxLines = 1) }
 
             OutlinedButton(
               onClick = { manualModelTarget = p; manualModelInput = "" },
-              modifier = Modifier.weight(0.8f),
+              modifier = Modifier.weight(0.65f),
+              contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
               border = androidx.compose.foundation.BorderStroke(1.dp, MotionLabBorder)
-            ) { Text("+ Model", color = MotionLabTextMain, fontSize = 11.sp) }
+            ) { Text("+ Model", color = MotionLabTextMain, fontSize = 10.sp, maxLines = 1) }
 
             IconButton(onClick = { editTarget = p }) {
               Icon(Icons.Filled.Edit, contentDescription = "Edit Provider", tint = MotionLabTextSecondary, modifier = Modifier.size(18.dp))
@@ -656,6 +686,7 @@ private fun ThirdPartyProvidersTab(devViewModel: DeveloperViewModel) {
             value = apiKey,
             onValueChange = { apiKey = it },
             label = { Text(if (existing != null) "New API Key (leave blank to keep)" else "API Key (encrypted locally)") },
+            visualTransformation = PasswordVisualTransformation(),
             singleLine = true
           )
         }
