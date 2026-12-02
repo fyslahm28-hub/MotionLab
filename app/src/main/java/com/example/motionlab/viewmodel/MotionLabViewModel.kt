@@ -1177,7 +1177,53 @@ class MotionLabViewModel(
   }
 
   fun loadCodeBridgeSample(framework: CodeFramework) {
-    _codeBridgeState.value = _codeBridgeState.value.copy(framework = framework)
+    val cur = _codeBridgeState.value
+    val shouldLoadSample = cur.rawCode.isBlank() ||
+      CodeFramework.entries.any { cur.rawCode.trim() == codeBridge.getSampleForFramework(it).trim() }
+    val nextCode = if (shouldLoadSample) codeBridge.getSampleForFramework(framework) else cur.rawCode
+    _codeBridgeState.value = cur.copy(
+      framework = framework,
+      rawCode = nextCode,
+      validation = codeBridge.validateCodeStatic(nextCode, framework)
+    )
+  }
+
+  /**
+   * One-click Claude-style Code/JSON -> Editable Timeline -> On-Device MP4 Export dialog launch.
+   */
+  fun compileCodeAndOpenMp4Export() {
+    if (!licenseService.hasPermission(_licenseState.value, FeaturePermission.AI_CODE_BRIDGE)) {
+      showSnackbar("AI Code Bridge permission is disabled for your account.")
+      return
+    }
+    val cur = _codeBridgeState.value
+    val codeToCompile = cur.rawCode.ifBlank { codeBridge.getSampleForFramework(cur.framework) }
+    viewModelScope.launch {
+      _codeBridgeState.value = cur.copy(rawCode = codeToCompile, isCompiling = true, isCompiled = false, repairProposal = null)
+      val res = codeBridge.compileCodeToEditableProject(codeToCompile, cur.framework)
+      if (res.isSuccess) {
+        val (validation, proj) = res.getOrThrow()
+        _codeBridgeState.value = _codeBridgeState.value.copy(
+          isCompiling = false,
+          isCompiled = true,
+          validation = validation,
+          compiledProject = proj
+        )
+        loadProjectIntoEditor(proj, navigate = true)
+        saveActiveProjectToCloud(forceCreate = true)
+        openExportDialog()
+        showSnackbar("Compiled '${proj.title}' from ${cur.framework.displayName} — ready to render MP4!")
+      } else {
+        val validation = codeBridge.validateCodeStatic(codeToCompile, cur.framework)
+        val err = res.exceptionOrNull()?.localizedMessage ?: "Compilation failed."
+        _codeBridgeState.value = _codeBridgeState.value.copy(
+          isCompiling = false,
+          isCompiled = false,
+          validation = validation.copy(isValid = false, error = err)
+        )
+        showSnackbar(err)
+      }
+    }
   }
 
   /**

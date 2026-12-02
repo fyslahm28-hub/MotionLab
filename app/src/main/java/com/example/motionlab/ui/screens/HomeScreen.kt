@@ -261,6 +261,13 @@ fun HomeScreen(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
           ) {
+            QuickPromptPill("Code / JSON -> Video") {
+              viewModel.loadCodeBridgeSample(com.example.motionlab.model.CodeFramework.JSON_VIDEO_SPEC)
+              viewModel.navigateTo(ScreenDestination.AI_CODE_BRIDGE)
+            }
+            QuickPromptPill("Claude Studio Artifact") {
+              viewModel.navigateTo(ScreenDestination.CLAUDE_STUDIO)
+            }
             QuickPromptPill("Make a YouTube video") {
               viewModel.navigateTo(ScreenDestination.AI_CREATE_AGENT)
             }

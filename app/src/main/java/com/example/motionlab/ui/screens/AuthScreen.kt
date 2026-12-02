@@ -174,6 +174,8 @@ fun SharedGoogleAuthModal(
           val sha1Match = remember(errText) {
             Regex("""APK SHA-1:\s*([0-9A-Fa-f:]{40,60})""").find(errText)?.groupValues?.getOrNull(1)
           }
+          val expectedFirebaseSha1 = "66:2E:EA:1C:FF:8D:9E:53:ED:7A:9A:4C:15:6E:D8:AD:B3:25:7B:5B"
+          val isMismatchedApk = !sha1Match.isNullOrBlank() && !sha1Match.equals(expectedFirebaseSha1, ignoreCase = true)
           var copiedSha by remember(errText) { mutableStateOf(false) }
           Surface(
             shape = RoundedCornerShape(10.dp),
@@ -194,6 +196,16 @@ fun SharedGoogleAuthModal(
                 lineHeight = 15.sp,
                 textAlign = TextAlign.Center
               )
+              if (isMismatchedApk) {
+                Text(
+                  text = "এই APK-টি পুরনো কী ($sha1Match) দিয়ে সাইন করা। AI Studio থেকে Push to GitHub করে নতুন APK ডাউনলোড করুন এবং আগের অ্যাপ আনইনস্টল করে নতুনটি ইনস্টল করুন (Expected SHA-1: $expectedFirebaseSha1)।",
+                  color = MotionLabGold,
+                  fontSize = 11.sp,
+                  lineHeight = 15.sp,
+                  textAlign = TextAlign.Center,
+                  fontWeight = FontWeight.SemiBold
+                )
+              }
               if (!sha1Match.isNullOrBlank()) {
                 OutlinedButton(
                   onClick = {

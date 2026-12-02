@@ -83,7 +83,10 @@ fun CodeBridgeScreen(
       }
 
       item {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+          modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
           CodeFramework.entries.forEach { fw ->
             FilterChip(
               selected = state.framework == fw,
@@ -103,11 +106,11 @@ fun CodeBridgeScreen(
             .border(1.dp, MotionLabAccent.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
         ) {
           Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Create Video with Code (AI Generator)", color = MotionLabAccent, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+            Text("Claude-Style Code / JSON -> Video Generator", color = MotionLabAccent, fontWeight = FontWeight.Bold, fontSize = 12.sp)
             OutlinedTextField(
               value = videoCodePrompt,
               onValueChange = { videoCodePrompt = it },
-              placeholder = { Text("Describe the video (e.g. 15s tech launch intro with kinetic titles)...", fontSize = 12.sp) },
+              placeholder = { Text("Describe the video (e.g. 15s tech launch intro with JSON scenes or Remotion TSX)...", fontSize = 12.sp) },
               minLines = 2,
               maxLines = 4,
               enabled = !state.isCompiling,
@@ -136,7 +139,21 @@ fun CodeBridgeScreen(
             .border(1.dp, MotionLabBorder, RoundedCornerShape(16.dp))
         ) {
           Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("Composition Source (${state.framework.language})", color = MotionLabAccent, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Text("Composition Source (${state.framework.language})", color = MotionLabAccent, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+              TextButton(
+                onClick = {
+                  viewModel.updateCodeBridgeInput(viewModel.codeBridge.getSampleForFramework(state.framework), state.framework)
+                },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+              ) {
+                Text("Load Sample", color = MotionLabAccent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+              }
+            }
             OutlinedTextField(
               value = state.rawCode,
               onValueChange = { viewModel.updateCodeBridgeInput(it) },
@@ -162,7 +179,7 @@ fun CodeBridgeScreen(
                 } else {
                   Icon(Icons.Filled.PlayArrow, contentDescription = null)
                   Spacer(modifier = Modifier.width(4.dp))
-                  Text("Validate & Compile")
+                  Text("Compile to Timeline")
                 }
               }
 
@@ -172,7 +189,7 @@ fun CodeBridgeScreen(
                   viewModel.requestDeveloperCompanionRepair(errCtx)
                 },
                 enabled = !state.isCompiling,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(0.9f)
               ) {
                 Icon(Icons.Filled.Build, contentDescription = null, tint = MotionLabGold, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(4.dp))
@@ -180,8 +197,19 @@ fun CodeBridgeScreen(
               }
             }
 
+            Button(
+              onClick = { viewModel.compileCodeAndOpenMp4Export() },
+              enabled = !state.isCompiling,
+              modifier = Modifier.fillMaxWidth().testTag("compile_and_export_mp4_button"),
+              colors = ButtonDefaults.buttonColors(containerColor = MotionLabAccent, contentColor = Color(0xFF062019))
+            ) {
+              Icon(Icons.Filled.MovieCreation, contentDescription = null, modifier = Modifier.size(17.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Compile Code & Render MP4 Video", fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+            }
+
             Text(
-              text = "Security Sandbox blocks shell/OS/network execution. Code is structurally compiled via your active AI provider into native editable MOTIONLAB AI timelines.",
+              text = "Supports JSON Video Specs, Remotion React TSX, HTML5/SVG/CSS Motion, MoviePy Python & MotionLab DSL. Deterministically compiles scenes, titles, and subtitles into rendered 1080p H.264 MP4 video.",
               color = MotionLabTextMuted,
               fontSize = 10.sp,
               lineHeight = 14.sp
@@ -216,12 +244,24 @@ fun CodeBridgeScreen(
                 Text("• $w", color = MotionLabTextMuted, fontSize = 11.sp)
               }
               if (state.isCompiled && state.compiledProject != null) {
-                Button(
-                  onClick = { viewModel.navigateTo(ScreenDestination.EDITOR) },
-                  modifier = Modifier.fillMaxWidth(),
-                  colors = ButtonDefaults.buttonColors(containerColor = MotionLabPrimary)
-                ) {
-                  Text("Open Compiled Timeline in Editor")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                  Button(
+                    onClick = { viewModel.navigateTo(ScreenDestination.EDITOR) },
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(containerColor = MotionLabPrimary)
+                  ) {
+                    Text("Open Timeline", fontSize = 12.sp)
+                  }
+                  Button(
+                    onClick = {
+                      viewModel.navigateTo(ScreenDestination.EDITOR)
+                      viewModel.openExportDialog()
+                    },
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(containerColor = MotionLabAccent, contentColor = Color(0xFF062019))
+                  ) {
+                    Text("Export 1080p MP4", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                  }
                 }
               }
             }

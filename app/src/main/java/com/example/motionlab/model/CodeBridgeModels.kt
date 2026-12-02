@@ -1,7 +1,9 @@
 package com.example.motionlab.model
 
 enum class CodeFramework(val displayName: String, val language: String) {
+  JSON_VIDEO_SPEC("JSON Video Spec (Claude Artifact)", "JSON"),
   REMOTION_REACT("Remotion (React)", "TypeScript / JSX"),
+  HTML5_CANVAS_MOTION("HTML5 / SVG / CSS Motion", "HTML / CSS / JS"),
   MOVIEPY_PYTHON("MoviePy (Python)", "Python"),
   MOTIONLAB_DSL("MotionLab Composition DSL", "Kotlin / JSON")
 }

@@ -111,9 +111,10 @@ jobs:
           SHA1_HEX="$(echo "${SHA1_COLON}" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
           echo "Debug APK Signing SHA-1: ${SHA1_COLON} (${SHA1_HEX})"
           if [ -f "app/google-services.json" ] && grep -qi "$SHA1_HEX" app/google-services.json; then
-            echo "Verified: debug.keystore SHA-1 matches app/google-services.json for Google Sign-In."
+            echo "Verified: debug.keystore SHA-1 (${SHA1_COLON}) matches app/google-services.json for Google Sign-In."
           else
-            echo "::warning::debug.keystore SHA-1 (${SHA1_COLON}) did not match app/google-services.json."
+            echo "::error::debug.keystore SHA-1 (${SHA1_COLON}) does NOT match app/google-services.json! Refusing to build an APK with a mismatched signing key."
+            exit 1
           fi
 
       - name: Run unit tests (optional)

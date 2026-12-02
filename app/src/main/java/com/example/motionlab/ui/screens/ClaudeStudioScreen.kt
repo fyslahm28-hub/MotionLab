@@ -292,7 +292,7 @@ fun ClaudeStudioScreen(
             OutlinedTextField(
               value = promptInput,
               onValueChange = { promptInput = it },
-              placeholder = { Text("Ask Claude to generate Remotion TSX, review code, or fix timeline errors...", fontSize = 12.sp) },
+              placeholder = { Text("Ask Claude or your active AI to generate JSON Video Spec, Remotion TSX, HTML5 Motion, or MoviePy video code...", fontSize = 12.sp) },
               minLines = 2,
               maxLines = 5,
               modifier = Modifier.fillMaxWidth().testTag("claude_prompt_input")
@@ -301,16 +301,19 @@ fun ClaudeStudioScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
               Button(
                 onClick = {
-                  val providerId = anthropicProvider?.id ?: "prov_anthropic"
+                  val hasAnthropicKey = anthropicProvider != null && devViewModel.hasStoredKey(anthropicProvider.vaultKeyId)
+                  val effectiveProv = if (hasAnthropicKey) anthropicProvider!! else aiProviders.firstOrNull { it.id == viewModel.globalDefaultProviderId.value } ?: anthropicProvider
+                  val providerId = effectiveProv?.id ?: "prov_firebase_gemini"
+                  val modelToUse = if (hasAnthropicKey) selectedModel else effectiveProv?.activeModel.orEmpty().ifBlank { selectedModel }
                   val ctx = devViewModel.buildClaudeProjectContextPacket(activeProject, codeState.rawCode)
                   devViewModel.sendExternalAgentMessage(
                     threadId = claudeThreadId,
                     providerId = providerId,
-                    modelId = selectedModel,
-                    systemPrompt = "You are Claude inside MOTIONLAB AI Studio. Generate clean, sandbox-safe Remotion TSX or MoviePy Python video compositions without shell, OS, or network calls.",
+                    modelId = modelToUse,
+                    systemPrompt = "You are Claude Artifact Video Engine inside MOTIONLAB AI Studio. Generate clean, sandbox-safe ${codeState.framework.displayName} (${codeState.framework.language}) video compositions with scenes, headlineText, voiceoverScript, and durationSec without shell, OS, or network calls.",
                     userText = promptInput,
                     projectContextSummary = ctx,
-                    taskType = "Claude Studio Code & Review"
+                    taskType = "Claude Studio Code-to-Video"
                   )
                   promptInput = ""
                 },
@@ -320,7 +323,21 @@ fun ClaudeStudioScreen(
               ) {
                 Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text(if (isBusy) busyLabel.ifBlank { "Running..." } else "Run via Anthropic API", fontSize = 12.sp)
+                Text(if (isBusy) busyLabel.ifBlank { "Running..." } else "Generate Code Artifact", fontSize = 12.sp)
+              }
+
+              OutlinedButton(
+                onClick = {
+                  viewModel.generateVideoCodeWithAi(promptInput, autoCompile = true)
+                  promptInput = ""
+                },
+                enabled = !isBusy && !codeState.isCompiling && promptInput.trim().length >= 3,
+                modifier = Modifier.weight(1f).testTag("claude_direct_build_video_btn"),
+                border = androidx.compose.foundation.BorderStroke(1.dp, MotionLabAccent)
+              ) {
+                Icon(Icons.Filled.MovieCreation, contentDescription = null, tint = MotionLabAccent, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Code -> Video", color = MotionLabAccent, fontWeight = FontWeight.Bold, fontSize = 12.sp)
               }
             }
           }
@@ -343,7 +360,21 @@ fun ClaudeStudioScreen(
               verticalAlignment = Alignment.CenterVertically
             ) {
               Text("Active Code Buffer (${codeState.rawCode.lines().size} lines)", color = MotionLabTextMain, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
-              Text(codeState.framework.displayName.substringBefore(" ("), color = MotionLabAccent, fontSize = 11.sp)
+              TextButton(
+                onClick = { viewModel.navigateTo(ScreenDestination.AI_CODE_BRIDGE) },
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+              ) {
+                Text("Open Full Code Bridge ->", color = MotionLabAccent, fontSize = 11.sp)
+              }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+              listOf(CodeFramework.JSON_VIDEO_SPEC, CodeFramework.REMOTION_REACT, CodeFramework.HTML5_CANVAS_MOTION, CodeFramework.MOVIEPY_PYTHON).forEach { fw ->
+                FilterChip(
+                  selected = codeState.framework == fw,
+                  onClick = { viewModel.loadCodeBridgeSample(fw) },
+                  label = { Text(fw.displayName.substringBefore(" ("), fontSize = 10.sp) }
+                )
+              }
             }
             Surface(shape = RoundedCornerShape(10.dp), color = MotionLabBackground, modifier = Modifier.fillMaxWidth()) {
               Text(
@@ -361,18 +392,15 @@ fun ClaudeStudioScreen(
                 colors = ButtonDefaults.buttonColors(containerColor = MotionLabPrimary),
                 modifier = Modifier.weight(1f).testTag("claude_validate_compile_btn")
               ) {
-                Text(if (codeState.isCompiling) "Compiling..." else "Validate & Integrate", fontSize = 12.sp)
+                Text(if (codeState.isCompiling) "Compiling..." else "Compile Timeline", fontSize = 12.sp)
               }
-              OutlinedButton(
-                onClick = {
-                  val err = codeState.validation?.error ?: "Check composition for syntax or sandbox issues"
-                  viewModel.requestDeveloperCompanionRepair(err)
-                },
+              Button(
+                onClick = { viewModel.compileCodeAndOpenMp4Export() },
                 enabled = !codeState.isCompiling,
-                modifier = Modifier.weight(0.8f),
-                border = androidx.compose.foundation.BorderStroke(1.dp, MotionLabBorder)
+                colors = ButtonDefaults.buttonColors(containerColor = MotionLabAccent, contentColor = Color(0xFF062019)),
+                modifier = Modifier.weight(1f).testTag("claude_render_mp4_btn")
               ) {
-                Text("Suggest Fix", color = MotionLabGold, fontSize = 12.sp)
+                Text("Render MP4 Video", fontWeight = FontWeight.Bold, fontSize = 12.sp)
               }
             }
             codeState.validation?.let { v ->
@@ -429,15 +457,21 @@ fun ClaudeStudioScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                   TextButton(onClick = {
                     val extracted = devViewModel.extractFirstCodeBlock(msg.content)
-                    viewModel.updateCodeBridgeInput(extracted)
-                    devViewModel.showBanner("Loaded Claude output into Code Buffer for validation.")
+                    viewModel.sendCodeToBridgeAndCompile(extracted)
                   }) {
-                    Text("Send to Code Buffer", color = MotionLabAccent, fontSize = 11.sp)
+                    Text("Compile to Video", color = MotionLabAccent, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                  }
+                  TextButton(onClick = {
+                    val extracted = devViewModel.extractFirstCodeBlock(msg.content)
+                    viewModel.updateCodeBridgeInput(extracted)
+                    devViewModel.showBanner("Loaded output into Code Buffer.")
+                  }) {
+                    Text("Load in Buffer", color = MotionLabTextMain, fontSize = 11.sp)
                   }
                   TextButton(onClick = {
                     viewModel.transferAgentOutputAsSubtitles(msg.content, speaker = "Claude")
                   }) {
-                    Text("Import as Subtitles", color = MotionLabTextSecondary, fontSize = 11.sp)
+                    Text("As Subtitles", color = MotionLabTextSecondary, fontSize = 11.sp)
                   }
                 }
               }
