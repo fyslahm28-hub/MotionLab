@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<resources>
+    <string name="firestore_database_id" translatable="false">ai-studio-android-motionla-d24e3dff-7c22-4b53-aaf1-5e9680dfe0a8</string>
+    <string name="recaptcha_site_key" translatable="false">6LeX_zwuAAAAACdlC0xxuZV3t93v5lq6lBX_cWda</string>
+</resources>

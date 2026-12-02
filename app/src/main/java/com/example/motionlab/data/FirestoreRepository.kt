@@ -1,0 +1,1005 @@
+package com.example.motionlab.data
+
+import android.content.Context
+import com.example.R
+import com.example.motionlab.firebase.OperationType
+import com.example.motionlab.firebase.handleFirestoreError
+import com.example.motionlab.model.*
+import com.google.firebase.Firebase
+import com.google.firebase.Timestamp
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.snapshots
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.tasks.await
+import java.util.UUID
+
+class FirestoreRepository(private val db: FirebaseFirestore) {
+
+  constructor(context: Context) : this(
+    FirebaseFirestore.getInstance(
+      context.applicationContext.getString(R.string.firestore_database_id)
+    )
+  )
+
+  private val auth = Firebase.auth
+
+  companion object {
+    const val BOOTSTRAP_ADMIN_EMAIL = "fyslahm28@gmail.com"
+  }
+
+  private fun requireUserId(): String {
+    return auth.currentUser?.uid
+      ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
+  }
+
+  private fun currentUserEmail(): String = auth.currentUser?.email ?: ""
+
+  private fun currentUserDisplayName(): String =
+    auth.currentUser?.displayName?.takeIf { it.isNotBlank() }
+      ?: currentUserEmail().substringBefore("@").takeIf { it.isNotBlank() }
+      ?: "Creator"
+
+  private fun isCurrentUserBootstrapAdmin(): Boolean {
+    val user = auth.currentUser ?: return false
+    return user.email.equals(BOOTSTRAP_ADMIN_EMAIL, ignoreCase = true) && user.isEmailVerified
+  }
+
+  // ------------------------------------------------------------------
+  // 1. User Profile & License Management
+  // ------------------------------------------------------------------
+  suspend fun ensureUserProfile(): Result<LicenseState> {
+    val uid = auth.currentUser?.uid
+      ?: return Result.failure(IllegalStateException("Not authenticated"))
+    val docPath = "users/$uid"
+    return try {
+      val docRef = db.collection("users").document(uid)
+      val snap = docRef.get().await()
+      if (snap.exists()) {
+        Result.success(parseUserProfile(snap, uid))
+      } else {
+        val bootstrapAdmin = isCurrentUserBootstrapAdmin()
+        val initialPerms = if (bootstrapAdmin) {
+          FeaturePermission.entries.map { it.name }
+        } else {
+          listOf(
+            FeaturePermission.AI_VIDEO_CREATION.name,
+            FeaturePermission.VOICE_CLONING.name,
+            FeaturePermission.SRT_STUDIO.name
+          )
+        }
+        val payload = buildMap<String, Any> {
+          put("userId", uid)
+          put("email", currentUserEmail().ifBlank { "$uid@motionlab.ai" }.take(254))
+          put("displayName", currentUserDisplayName().take(120))
+          auth.currentUser?.photoUrl?.toString()?.take(1000)?.takeIf { it.isNotBlank() }?.let {
+            put("photoUrl", it)
+          }
+          put("role", if (bootstrapAdmin) "admin" else "user")
+          put("tier", if (bootstrapAdmin) LicenseTier.STUDIO_ENTERPRISE.name else LicenseTier.FREE.name)
+          put("active", true)
+          put("suspended", false)
+          put("licenseKey", if (bootstrapAdmin) "ADMIN-STUDIO-MASTER" else "")
+          put("maxDevices", if (bootstrapAdmin) 10 else 2)
+          put("exportCountMonth", 0)
+          put("exportMonthlyLimit", if (bootstrapAdmin) 1000 else 10)
+          put("expiryDate", "2099-12-31")
+          put("permissions", initialPerms)
+          put("createdAt", FieldValue.serverTimestamp())
+          put("updatedAt", FieldValue.serverTimestamp())
+        }
+        docRef.set(payload).await()
+        val createdSnap = docRef.get().await()
+        Result.success(parseUserProfile(createdSnap, uid))
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  fun observeUserProfile(): Flow<LicenseState> = flow {
+    val uid = requireUserId()
+    val path = "users/$uid"
+    emitAll(
+      db.collection("users").document(uid)
+        .snapshots()
+        .map { snap ->
+          if (snap.exists()) parseUserProfile(snap, uid)
+          else LicenseState(userId = uid, ownerEmail = currentUserEmail(), displayName = currentUserDisplayName())
+        }
+        .catch { error ->
+          val firestoreError = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+          if (firestoreError == null && error is CancellationException) throw error
+          val exceptionToLog = firestoreError ?: (error as? Exception)
+          if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+            handleFirestoreError(exceptionToLog, OperationType.GET, path)
+          }
+          throw error
+        }
+    )
+  }
+
+  suspend fun incrementMonthlyExportCount(currentCount: Int): Result<Unit> {
+    val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
+    val docPath = "users/$uid"
+    return try {
+      db.collection("users").document(uid)
+        .update(
+          mapOf(
+            "exportCountMonth" to (currentCount + 1),
+            "updatedAt" to FieldValue.serverTimestamp()
+          )
+        ).await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun redeemLicenseKey(rawCode: String): Result<LicenseTier> {
+    val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
+    val code = rawCode.trim().uppercase()
+    if (code.length < 4 || code.length > 64 || !code.matches(Regex("^[A-Za-z0-9._-]+$"))) {
+      return Result.failure(IllegalArgumentException("License key format is invalid (use 4-64 letters, numbers, or dashes)."))
+    }
+    val licPath = "licenses/$code"
+    return try {
+      val licRef = db.collection("licenses").document(code)
+      val licSnap = licRef.get().await()
+      if (!licSnap.exists()) {
+        return Result.failure(IllegalArgumentException("License key '$code' was not found."))
+      }
+      val lic = licSnap.toObject(ManagedLicenseRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        ?: return Result.failure(IllegalStateException("Invalid license record."))
+      if (!lic.active) {
+        return Result.failure(IllegalStateException("License key '$code' has been revoked or deactivated."))
+      }
+      if (lic.assignedUserId.isNotBlank() && lic.assignedUserId != uid) {
+        return Result.failure(IllegalStateException("License key '$code' is already claimed by another account."))
+      }
+
+      // 1. Claim license if unassigned
+      if (lic.assignedUserId.isBlank()) {
+        licRef.update(
+          mapOf(
+            "assignedUserId" to uid,
+            "assignedEmail" to currentUserEmail(),
+            "updatedAt" to FieldValue.serverTimestamp()
+          )
+        ).await()
+      }
+
+      // 2. Apply verified entitlements to user profile
+      val userPath = "users/$uid"
+      try {
+        db.collection("users").document(uid).update(
+          mapOf(
+            "licenseKey" to code,
+            "tier" to lic.tier,
+            "maxDevices" to lic.maxDevices,
+            "exportMonthlyLimit" to lic.exportMonthlyLimit,
+            "expiryDate" to lic.expiryDate,
+            "permissions" to lic.permissions,
+            "active" to true,
+            "updatedAt" to FieldValue.serverTimestamp()
+          )
+        ).await()
+      } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.UPDATE, userPath)
+        return Result.failure(e)
+      }
+
+      logAuditEvent("LICENSE_REDEEMED", "Activated license $code (${lic.tier})", "NORMAL")
+      Result.success(lic.resolvedTier())
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, licPath)
+      Result.failure(e)
+    }
+  }
+
+  // Admin: update own/target user permissions & tier
+  suspend fun adminUpdateUserEntitlements(
+    targetUserId: String,
+    tier: LicenseTier,
+    permissions: Set<FeaturePermission>,
+    exportMonthlyLimit: Int,
+    suspended: Boolean
+  ): Result<Unit> {
+    val docPath = "users/$targetUserId"
+    return try {
+      requireUserId()
+      db.collection("users").document(targetUserId).update(
+        mapOf(
+          "tier" to tier.name,
+          "permissions" to permissions.map { it.name },
+          "exportMonthlyLimit" to exportMonthlyLimit.coerceIn(0, 100000),
+          "suspended" to suspended,
+          "active" to !suspended,
+          "updatedAt" to FieldValue.serverTimestamp()
+        )
+      ).await()
+      logAuditEvent("ADMIN_USER_UPDATE", "Updated entitlements for $targetUserId -> ${tier.name}", "WARNING")
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  // Admin: manage license catalog
+  fun observeManagedLicenses(): Flow<List<ManagedLicenseRecord>> = flow {
+    val uid = requireUserId()
+    val path = "licenses"
+    emitAll(
+      db.collection("licenses")
+        .orderBy("createdAt", Query.Direction.DESCENDING)
+        .snapshots()
+        .map { snap ->
+          snap.toObjects(ManagedLicenseRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        }
+        .catch { error ->
+          val firestoreError = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+          if (firestoreError == null && error is CancellationException) throw error
+          val exceptionToLog = firestoreError ?: (error as? Exception)
+          if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+            handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+          }
+          throw error
+        }
+    )
+  }
+
+  suspend fun createManagedLicense(
+    code: String,
+    tier: LicenseTier,
+    maxDevices: Int,
+    exportMonthlyLimit: Int,
+    expiryDate: String,
+    permissions: Set<FeaturePermission>
+  ): Result<String> {
+    val normalized = code.trim().uppercase()
+    if (normalized.length < 4 || normalized.length > 64 || !normalized.matches(Regex("^[A-Za-z0-9._-]+$"))) {
+      return Result.failure(IllegalArgumentException("Invalid license code format."))
+    }
+    val docPath = "licenses/$normalized"
+    return try {
+      val uid = requireUserId()
+      val payload = mapOf(
+        "code" to normalized,
+        "tier" to tier.name,
+        "active" to true,
+        "maxDevices" to maxDevices.coerceIn(1, 50),
+        "exportMonthlyLimit" to exportMonthlyLimit.coerceIn(0, 100000),
+        "expiryDate" to expiryDate.take(32),
+        "permissions" to permissions.map { it.name },
+        "assignedUserId" to "",
+        "assignedEmail" to "",
+        "createdBy" to uid,
+        "createdAt" to FieldValue.serverTimestamp(),
+        "updatedAt" to FieldValue.serverTimestamp()
+      )
+      db.collection("licenses").document(normalized).set(payload).await()
+      logAuditEvent("LICENSE_CREATED", "Issued license $normalized (${tier.displayName})", "NORMAL")
+      Result.success(normalized)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.CREATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun toggleLicenseActive(code: String, active: Boolean): Result<Unit> {
+    val docPath = "licenses/$code"
+    return try {
+      requireUserId()
+      db.collection("licenses").document(code).update(
+        mapOf("active" to active, "updatedAt" to FieldValue.serverTimestamp())
+      ).await()
+      logAuditEvent("LICENSE_TOGGLE", "License $code set active=$active", "WARNING")
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 2. Video Projects & Version History
+  // ------------------------------------------------------------------
+  fun observeProjects(): Flow<List<MotionLabProject>> = flow {
+    val uid = requireUserId()
+    val path = "users/$uid/projects"
+    emitAll(
+      db.collection("users").document(uid).collection("projects")
+        .orderBy("updatedAt", Query.Direction.DESCENDING)
+        .snapshots()
+        .map { snap -> snap.documents.mapNotNull { parseProject(it) } }
+        .catch { error ->
+          val firestoreError = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+          if (firestoreError == null && error is CancellationException) throw error
+          val exceptionToLog = firestoreError ?: (error as? Exception)
+          if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+            handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+          }
+          throw error
+        }
+    )
+  }
+
+  suspend fun saveProject(project: MotionLabProject, forceCreate: Boolean = false): Result<String> {
+    val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
+    val safeId = sanitizeDocId(project.id)
+    val docPath = "users/$uid/projects/$safeId"
+    return try {
+      val docRef = db.collection("users").document(uid).collection("projects").document(safeId)
+      val exists = if (forceCreate) false else docRef.get().await().exists()
+      val mutableFields = projectToFirestoreMap(uid, project, includeCreatedAt = !exists)
+      if (exists) {
+        docRef.update(mutableFields).await()
+      } else {
+        docRef.set(mutableFields).await()
+      }
+      Result.success(safeId)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun deleteProject(projectId: String): Result<Unit> {
+    val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
+    val docPath = "users/$uid/projects/$projectId"
+    return try {
+      db.collection("users").document(uid).collection("projects").document(projectId).delete().await()
+      logAuditEvent("PROJECT_DELETED", "Deleted project $projectId", "WARNING")
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.DELETE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  fun observeProjectVersions(projectId: String): Flow<List<ProjectVersion>> = flow {
+    val uid = requireUserId()
+    val path = "users/$uid/projects/$projectId/versions"
+    emitAll(
+      db.collection("users").document(uid)
+        .collection("projects").document(projectId)
+        .collection("versions")
+        .orderBy("createdAt", Query.Direction.DESCENDING)
+        .snapshots()
+        .map { snap -> snap.documents.mapNotNull { parseVersion(it) } }
+        .catch { error ->
+          val firestoreError = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+          if (firestoreError == null && error is CancellationException) throw error
+          val exceptionToLog = firestoreError ?: (error as? Exception)
+          if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+            handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+          }
+          throw error
+        }
+    )
+  }
+
+  suspend fun createProjectVersionSnapshot(
+    project: MotionLabProject,
+    versionNumber: Int,
+    description: String
+  ): Result<Unit> {
+    val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
+    val safeProjId = sanitizeDocId(project.id)
+    val verId = "ver_${versionNumber}_${System.currentTimeMillis()}"
+    val docPath = "users/$uid/projects/$safeProjId/versions/$verId"
+    return try {
+      val payload = mapOf(
+        "userId" to uid,
+        "projectId" to safeProjId,
+        "versionNumber" to versionNumber.coerceIn(1, 10000),
+        "description" to description.ifBlank { "Saved snapshot" }.take(300),
+        "clipCount" to project.videoClips.size.coerceIn(0, 200),
+        "durationMs" to project.durationMs.coerceIn(0L, 7200000L),
+        "snapshotTitle" to project.title.ifBlank { "Untitled Project" }.take(140),
+        "clips" to project.videoClips.take(200).map { clipToMap(it) },
+        "audioTracks" to project.audioTracks.take(100).map { audioToMap(it) },
+        "subtitles" to project.subtitles.take(1000).map { subtitleToMap(it) },
+        "textOverlays" to project.textOverlays.take(200).map { textOverlayToMap(it) },
+        "createdAt" to FieldValue.serverTimestamp()
+      )
+      db.collection("users").document(uid)
+        .collection("projects").document(safeProjId)
+        .collection("versions").document(verId)
+        .set(payload)
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.CREATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 3. Media Assets Library
+  // ------------------------------------------------------------------
+  fun observeAssets(): Flow<List<MediaAssetRecord>> = flow {
+    val uid = requireUserId()
+    val path = "users/$uid/assets"
+    emitAll(
+      db.collection("users").document(uid).collection("assets")
+        .orderBy("createdAt", Query.Direction.DESCENDING)
+        .snapshots()
+        .map { snap ->
+          snap.toObjects(MediaAssetRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        }
+        .catch { error ->
+          val firestoreError = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+          if (firestoreError == null && error is CancellationException) throw error
+          val exceptionToLog = firestoreError ?: (error as? Exception)
+          if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+            handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+          }
+          throw error
+        }
+    )
+  }
+
+  suspend fun saveAsset(
+    title: String,
+    assetType: AssetType,
+    folder: String,
+    format: String,
+    durationMs: Long,
+    sizeBytes: Long,
+    localUri: String,
+    mimeType: String
+  ): Result<String> {
+    val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
+    val assetId = "asset_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+    val docPath = "users/$uid/assets/$assetId"
+    return try {
+      val payload = mapOf(
+        "userId" to uid,
+        "title" to title.ifBlank { "Untitled Asset" }.take(200),
+        "assetType" to assetType.name,
+        "folder" to folder.ifBlank { "Imports" }.take(80),
+        "format" to format.ifBlank { "FILE" }.take(32),
+        "durationMs" to durationMs.coerceIn(0L, 7200000L),
+        "sizeBytes" to sizeBytes.coerceIn(0L, Int.MAX_VALUE.toLong()),
+        "localUri" to localUri.take(1000),
+        "mimeType" to mimeType.take(120),
+        "createdAt" to FieldValue.serverTimestamp()
+      )
+      db.collection("users").document(uid).collection("assets").document(assetId).set(payload).await()
+      Result.success(assetId)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.CREATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  suspend fun deleteAsset(assetId: String): Result<Unit> {
+    val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
+    val docPath = "users/$uid/assets/$assetId"
+    return try {
+      db.collection("users").document(uid).collection("assets").document(assetId).delete().await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.DELETE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 4. Export History
+  // ------------------------------------------------------------------
+  fun observeExports(): Flow<List<ExportJobRecord>> = flow {
+    val uid = requireUserId()
+    val path = "users/$uid/exports"
+    emitAll(
+      db.collection("users").document(uid).collection("exports")
+        .orderBy("createdAt", Query.Direction.DESCENDING)
+        .snapshots()
+        .map { snap ->
+          snap.toObjects(ExportJobRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        }
+        .catch { error ->
+          val firestoreError = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+          if (firestoreError == null && error is CancellationException) throw error
+          val exceptionToLog = firestoreError ?: (error as? Exception)
+          if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+            handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+          }
+          throw error
+        }
+    )
+  }
+
+  suspend fun recordExport(
+    projectId: String,
+    projectTitle: String,
+    fileName: String,
+    resolution: String,
+    fps: Int,
+    burnInSubtitles: Boolean,
+    fileSizeBytes: Long,
+    outputUri: String,
+    status: String
+  ): Result<String> {
+    val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
+    val expId = "exp_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+    val docPath = "users/$uid/exports/$expId"
+    return try {
+      val safeFps = if (fps in listOf(24, 30, 60)) fps else 30
+      val safeStatus = if (status in listOf("COMPLETED", "FAILED", "CANCELLED")) status else "FAILED"
+      val payload = mapOf(
+        "userId" to uid,
+        "projectId" to sanitizeDocId(projectId),
+        "projectTitle" to projectTitle.ifBlank { "Untitled" }.take(140),
+        "fileName" to fileName.ifBlank { "export.mp4" }.take(200),
+        "resolution" to resolution.take(32),
+        "fps" to safeFps,
+        "burnInSubtitles" to burnInSubtitles,
+        "fileSizeBytes" to fileSizeBytes.coerceIn(0L, Int.MAX_VALUE.toLong()),
+        "outputUri" to outputUri.take(1000),
+        "status" to safeStatus,
+        "createdAt" to FieldValue.serverTimestamp()
+      )
+      db.collection("users").document(uid).collection("exports").document(expId).set(payload).await()
+      Result.success(expId)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.CREATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 5. Immutable Audit Logs
+  // ------------------------------------------------------------------
+  fun observeAuditLogs(isAdmin: Boolean): Flow<List<AuditLogEntry>> = flow {
+    val uid = requireUserId()
+    val path = "auditLogs"
+    val query = if (isAdmin) {
+      db.collection("auditLogs")
+        .orderBy("createdAt", Query.Direction.DESCENDING)
+        .limit(50)
+    } else {
+      db.collection("auditLogs")
+        .whereEqualTo("actorUid", uid)
+        .limit(50)
+    }
+    emitAll(
+      query.snapshots()
+        .map { snap ->
+          snap.documents.mapNotNull { doc ->
+            val data = doc.getData(DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) ?: return@mapNotNull null
+            val ts = (data["createdAt"] as? Timestamp)?.toDate()?.time ?: System.currentTimeMillis()
+            AuditLogEntry(
+              id = doc.id,
+              actorUid = data["actorUid"] as? String ?: "",
+              actorEmail = data["actorEmail"] as? String ?: "",
+              timestamp = ts,
+              eventType = data["eventType"] as? String ?: "EVENT",
+              description = data["description"] as? String ?: "",
+              severity = data["severity"] as? String ?: "NORMAL"
+            )
+          }.sortedByDescending { it.timestamp }
+        }
+        .catch { error ->
+          val firestoreError = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+          if (firestoreError == null && error is CancellationException) throw error
+          val exceptionToLog = firestoreError ?: (error as? Exception)
+          if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+            handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+          }
+          throw error
+        }
+    )
+  }
+
+  suspend fun logAuditEvent(
+    eventType: String,
+    description: String,
+    severity: String = "NORMAL"
+  ): Result<Unit> {
+    val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
+    val logId = "log_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+    val docPath = "auditLogs/$logId"
+    return try {
+      val safeSeverity = if (severity in listOf("NORMAL", "WARNING", "CRITICAL")) severity else "NORMAL"
+      val payload = mapOf(
+        "actorUid" to uid,
+        "actorEmail" to currentUserEmail().take(254),
+        "eventType" to eventType.ifBlank { "SYSTEM" }.take(64),
+        "description" to description.ifBlank { "Action recorded" }.take(500),
+        "severity" to safeSeverity,
+        "createdAt" to FieldValue.serverTimestamp()
+      )
+      db.collection("auditLogs").document(logId).set(payload).await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.CREATE, docPath)
+      Result.failure(e)
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Native Map Serializers & Safe Deserializers
+  // ------------------------------------------------------------------
+  private fun sanitizeDocId(raw: String): String {
+    val cleaned = raw.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(120)
+    return if (cleaned.isNotBlank()) cleaned else "proj_${System.currentTimeMillis()}"
+  }
+
+  private fun parseUserProfile(doc: DocumentSnapshot, uid: String): LicenseState {
+    val data = doc.getData(DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) ?: return LicenseState(userId = uid)
+    val rawTier = data["tier"] as? String ?: LicenseTier.FREE.name
+    val tier = enumValues<LicenseTier>().firstOrNull { it.name == rawTier } ?: LicenseTier.FREE
+    val rawPerms = (data["permissions"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+    val perms = rawPerms.mapNotNull { code ->
+      enumValues<FeaturePermission>().firstOrNull { it.name == code || it.code == code }
+    }.toSet()
+    return LicenseState(
+      userId = uid,
+      displayName = data["displayName"] as? String ?: currentUserDisplayName(),
+      role = data["role"] as? String ?: "user",
+      licenseKey = data["licenseKey"] as? String ?: "",
+      tier = tier,
+      isActive = data["active"] as? Boolean ?: true,
+      isSuspended = data["suspended"] as? Boolean ?: false,
+      ownerEmail = data["email"] as? String ?: currentUserEmail(),
+      expiryDate = data["expiryDate"] as? String ?: "2099-12-31",
+      activeDevices = 1,
+      maxDevices = (data["maxDevices"] as? Number)?.toInt() ?: 2,
+      activePermissions = perms,
+      exportCountMonth = (data["exportCountMonth"] as? Number)?.toInt() ?: 0,
+      exportMonthlyLimit = (data["exportMonthlyLimit"] as? Number)?.toInt() ?: 10
+    )
+  }
+
+  private fun projectToFirestoreMap(
+    uid: String,
+    p: MotionLabProject,
+    includeCreatedAt: Boolean
+  ): Map<String, Any> {
+    val map = mutableMapOf<String, Any>(
+      "userId" to uid,
+      "title" to p.title.ifBlank { "Untitled Project" }.take(140),
+      "description" to p.description.take(2000),
+      "aspectRatio" to p.aspectRatio.name,
+      "resolution" to p.resolution.name,
+      "fps" to (if (p.fps in listOf(24, 30, 60)) p.fps else 30),
+      "durationMs" to p.durationMs.coerceIn(0L, 7200000L),
+      "coverResName" to p.coverResName.ifBlank { DrawableNameMapper.toName(p.coverDrawableRes) }.take(120),
+      "activeEffect" to p.activeEffect.name,
+      "activeMask" to p.activeMask.name,
+      "overlayOpacity" to p.overlayOpacity.coerceIn(0f, 1f).toDouble(),
+      "archived" to p.isArchived,
+      "versionCount" to p.versionCount.coerceIn(0, 10000),
+      "clips" to p.videoClips.take(200).map { clipToMap(it) },
+      "audioTracks" to p.audioTracks.take(100).map { audioToMap(it) },
+      "subtitles" to p.subtitles.take(1000).map { subtitleToMap(it) },
+      "textOverlays" to p.textOverlays.take(200).map { textOverlayToMap(it) },
+      "scenes" to p.scenes.take(100).map { sceneToMap(it) },
+      "stickers" to p.stickers.take(200).map { stickerToMap(it) },
+      "keyframes" to p.keyframes.take(300).map { keyframeToMap(it) },
+      "updatedAt" to FieldValue.serverTimestamp()
+    )
+    if (p.coverUri.isNotBlank()) map["coverUri"] = p.coverUri.take(1000)
+    if (p.overlayUri.isNotBlank()) map["overlayUri"] = p.overlayUri.take(1000)
+    if (includeCreatedAt) map["createdAt"] = FieldValue.serverTimestamp()
+    return map
+  }
+
+  private fun parseProject(doc: DocumentSnapshot): MotionLabProject? {
+    val data = doc.getData(DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) ?: return null
+    val aspect = enumValues<AspectRatio>().firstOrNull { it.name == data["aspectRatio"] } ?: AspectRatio.RATIO_16_9
+    val res = enumValues<ExportResolution>().firstOrNull { it.name == data["resolution"] } ?: ExportResolution.RES_1080P
+    val effect = enumValues<VideoEffect>().firstOrNull { it.name == data["activeEffect"] } ?: VideoEffect.NONE
+    val mask = enumValues<MaskShape>().firstOrNull { it.name == data["activeMask"] } ?: MaskShape.NONE
+    val coverName = data["coverResName"] as? String ?: "sample_scenic_mountain"
+    val createdMs = (data["createdAt"] as? Timestamp)?.toDate()?.time ?: System.currentTimeMillis()
+    val updatedMs = (data["updatedAt"] as? Timestamp)?.toDate()?.time ?: createdMs
+
+    return MotionLabProject(
+      id = doc.id,
+      title = data["title"] as? String ?: "Untitled Project",
+      description = data["description"] as? String ?: "",
+      aspectRatio = aspect,
+      resolution = res,
+      fps = (data["fps"] as? Number)?.toInt() ?: 30,
+      durationMs = (data["durationMs"] as? Number)?.toLong() ?: 0L,
+      videoClips = parseClips(data["clips"]),
+      audioTracks = parseAudioTracks(data["audioTracks"]),
+      subtitles = parseSubtitles(data["subtitles"]),
+      textOverlays = parseTextOverlays(data["textOverlays"]),
+      scenes = parseScenes(data["scenes"]),
+      stickers = parseStickers(data["stickers"]),
+      keyframes = parseKeyframes(data["keyframes"]),
+      activeEffect = effect,
+      activeMask = mask,
+      overlayUri = data["overlayUri"] as? String ?: "",
+      overlayOpacity = (data["overlayOpacity"] as? Number)?.toFloat() ?: 0.45f,
+      coverDrawableRes = DrawableNameMapper.toResId(coverName),
+      coverResName = coverName,
+      coverUri = data["coverUri"] as? String ?: "",
+      createdAt = createdMs,
+      updatedAt = updatedMs,
+      isArchived = data["archived"] as? Boolean ?: false,
+      versionCount = (data["versionCount"] as? Number)?.toInt() ?: 1
+    )
+  }
+
+  private fun parseVersion(doc: DocumentSnapshot): ProjectVersion? {
+    val data = doc.getData(DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) ?: return null
+    val ts = (data["createdAt"] as? Timestamp)?.toDate()?.time ?: System.currentTimeMillis()
+    return ProjectVersion(
+      versionId = doc.id,
+      versionNumber = (data["versionNumber"] as? Number)?.toInt() ?: 1,
+      timestamp = ts,
+      description = data["description"] as? String ?: "Snapshot",
+      clipCount = (data["clipCount"] as? Number)?.toInt() ?: 0,
+      durationMs = (data["durationMs"] as? Number)?.toLong() ?: 0L,
+      snapshotTitle = data["snapshotTitle"] as? String ?: "",
+      snapshotClips = parseClips(data["clips"]),
+      snapshotAudioTracks = parseAudioTracks(data["audioTracks"]),
+      snapshotSubtitles = parseSubtitles(data["subtitles"]),
+      snapshotTextOverlays = parseTextOverlays(data["textOverlays"])
+    )
+  }
+
+  private fun clipToMap(c: VideoClip): Map<String, Any> = mapOf(
+    "id" to c.id,
+    "name" to c.name.take(120),
+    "thumbResName" to DrawableNameMapper.toName(c.thumbnailRes),
+    "mediaUri" to c.mediaUri.take(1000),
+    "mediaType" to c.mediaType.name,
+    "durationMs" to c.durationMs,
+    "startOffsetMs" to c.startOffsetMs,
+    "trimStartMs" to c.trimStartMs,
+    "trimEndMs" to c.trimEndMs,
+    "volume" to c.volume.toDouble(),
+    "speed" to c.speed.toDouble(),
+    "filter" to c.filter.name,
+    "brightness" to c.brightness.toDouble(),
+    "contrast" to c.contrast.toDouble(),
+    "saturation" to c.saturation.toDouble(),
+    "muted" to c.isMuted,
+    "transition" to c.transition.name,
+    "animation" to c.animation.name,
+    "cropAspect" to c.cropAspect,
+    "scale" to c.scale.toDouble(),
+    "rotationDeg" to c.rotationDeg.toDouble()
+  )
+
+  @Suppress("UNCHECKED_CAST")
+  private fun parseClips(raw: Any?): List<VideoClip> = (raw as? List<*>)?.mapNotNull { item ->
+    val m = item as? Map<String, Any?> ?: return@mapNotNull null
+    VideoClip(
+      id = m["id"] as? String ?: "clip_${UUID.randomUUID().toString().take(6)}",
+      name = m["name"] as? String ?: "Clip",
+      thumbnailRes = DrawableNameMapper.toResId(m["thumbResName"] as? String),
+      mediaUri = m["mediaUri"] as? String ?: "",
+      mediaType = enumValues<MediaType>().firstOrNull { it.name == m["mediaType"] } ?: MediaType.RESOURCE,
+      durationMs = (m["durationMs"] as? Number)?.toLong() ?: 5000L,
+      startOffsetMs = (m["startOffsetMs"] as? Number)?.toLong() ?: 0L,
+      trimStartMs = (m["trimStartMs"] as? Number)?.toLong() ?: 0L,
+      trimEndMs = (m["trimEndMs"] as? Number)?.toLong() ?: 0L,
+      volume = (m["volume"] as? Number)?.toFloat() ?: 1.0f,
+      speed = (m["speed"] as? Number)?.toFloat() ?: 1.0f,
+      filter = enumValues<VideoFilter>().firstOrNull { it.name == m["filter"] } ?: VideoFilter.ORIGINAL,
+      brightness = (m["brightness"] as? Number)?.toFloat() ?: 1.0f,
+      contrast = (m["contrast"] as? Number)?.toFloat() ?: 1.0f,
+      saturation = (m["saturation"] as? Number)?.toFloat() ?: 1.0f,
+      isMuted = m["muted"] as? Boolean ?: false,
+      transition = enumValues<TransitionType>().firstOrNull { it.name == m["transition"] } ?: TransitionType.NONE,
+      animation = enumValues<ClipAnimationStyle>().firstOrNull { it.name == m["animation"] } ?: ClipAnimationStyle.NONE,
+      cropAspect = m["cropAspect"] as? String ?: "FREE",
+      scale = (m["scale"] as? Number)?.toFloat() ?: 1.0f,
+      rotationDeg = (m["rotationDeg"] as? Number)?.toFloat() ?: 0f
+    )
+  } ?: emptyList()
+
+  private fun audioToMap(a: AudioTrackItem): Map<String, Any> = mapOf(
+    "id" to a.id,
+    "name" to a.name.take(120),
+    "category" to a.category,
+    "durationMs" to a.durationMs,
+    "startOffsetMs" to a.startOffsetMs,
+    "volume" to a.volume.toDouble(),
+    "muted" to a.isMuted,
+    "audioUri" to a.audioUri.take(1000),
+    "waveformPoints" to a.waveformPoints.take(64).map { it.toDouble() }
+  )
+
+  @Suppress("UNCHECKED_CAST")
+  private fun parseAudioTracks(raw: Any?): List<AudioTrackItem> = (raw as? List<*>)?.mapNotNull { item ->
+    val m = item as? Map<String, Any?> ?: return@mapNotNull null
+    AudioTrackItem(
+      id = m["id"] as? String ?: "aud_${UUID.randomUUID().toString().take(6)}",
+      name = m["name"] as? String ?: "Audio Track",
+      category = m["category"] as? String ?: "BGM",
+      durationMs = (m["durationMs"] as? Number)?.toLong() ?: 5000L,
+      startOffsetMs = (m["startOffsetMs"] as? Number)?.toLong() ?: 0L,
+      volume = (m["volume"] as? Number)?.toFloat() ?: 0.85f,
+      isMuted = m["muted"] as? Boolean ?: false,
+      audioUri = m["audioUri"] as? String ?: "",
+      waveformPoints = (m["waveformPoints"] as? List<*>)?.mapNotNull { (it as? Number)?.toFloat() } ?: emptyList()
+    )
+  } ?: emptyList()
+
+  private fun subtitleToMap(s: SubtitleItem): Map<String, Any> = mapOf(
+    "id" to s.id,
+    "index" to s.index,
+    "startMs" to s.startMs,
+    "endMs" to s.endMs,
+    "text" to s.text.take(400),
+    "speaker" to s.speaker.take(80)
+  )
+
+  @Suppress("UNCHECKED_CAST")
+  private fun parseSubtitles(raw: Any?): List<SubtitleItem> = (raw as? List<*>)?.mapNotNull { item ->
+    val m = item as? Map<String, Any?> ?: return@mapNotNull null
+    SubtitleItem(
+      id = m["id"] as? String ?: "sub_${UUID.randomUUID().toString().take(6)}",
+      index = (m["index"] as? Number)?.toInt() ?: 1,
+      startMs = (m["startMs"] as? Number)?.toLong() ?: 0L,
+      endMs = (m["endMs"] as? Number)?.toLong() ?: 2500L,
+      text = m["text"] as? String ?: "",
+      speaker = m["speaker"] as? String ?: "Narrator"
+    )
+  } ?: emptyList()
+
+  private fun textOverlayToMap(t: TextOverlayItem): Map<String, Any> = mapOf(
+    "id" to t.id,
+    "text" to t.text.take(240),
+    "startMs" to t.startMs,
+    "endMs" to t.endMs,
+    "colorHex" to t.colorHex,
+    "fontSizeSp" to t.fontSizeSp,
+    "animation" to t.animation.name,
+    "bold" to t.isBold,
+    "alignmentY" to t.alignmentY.toDouble()
+  )
+
+  @Suppress("UNCHECKED_CAST")
+  private fun parseTextOverlays(raw: Any?): List<TextOverlayItem> = (raw as? List<*>)?.mapNotNull { item ->
+    val m = item as? Map<String, Any?> ?: return@mapNotNull null
+    TextOverlayItem(
+      id = m["id"] as? String ?: "txt_${UUID.randomUUID().toString().take(6)}",
+      text = m["text"] as? String ?: "Title",
+      startMs = (m["startMs"] as? Number)?.toLong() ?: 0L,
+      endMs = (m["endMs"] as? Number)?.toLong() ?: 4000L,
+      colorHex = m["colorHex"] as? String ?: "#FFFFFF",
+      fontSizeSp = (m["fontSizeSp"] as? Number)?.toInt() ?: 22,
+      animation = enumValues<TextAnimationStyle>().firstOrNull { it.name == m["animation"] }
+        ?: TextAnimationStyle.POP_BOUNCE,
+      isBold = m["bold"] as? Boolean ?: true,
+      alignmentY = (m["alignmentY"] as? Number)?.toFloat() ?: 0.75f
+    )
+  } ?: emptyList()
+
+  private fun sceneToMap(s: StoryboardScene): Map<String, Any> = mapOf(
+    "sceneNumber" to s.sceneNumber,
+    "title" to s.title.take(120),
+    "visualDescription" to s.visualDescription.take(400),
+    "voiceoverScript" to s.voiceoverScript.take(500),
+    "durationSec" to s.durationSec,
+    "visualResName" to DrawableNameMapper.toName(s.sceneVisualRes),
+    "cameraMovement" to s.cameraMovement.take(80),
+    "mood" to s.mood.take(60)
+  )
+
+  @Suppress("UNCHECKED_CAST")
+  private fun parseScenes(raw: Any?): List<StoryboardScene> = (raw as? List<*>)?.mapNotNull { item ->
+    val m = item as? Map<String, Any?> ?: return@mapNotNull null
+    StoryboardScene(
+      sceneNumber = (m["sceneNumber"] as? Number)?.toInt() ?: 1,
+      title = m["title"] as? String ?: "Scene",
+      visualDescription = m["visualDescription"] as? String ?: "",
+      voiceoverScript = m["voiceoverScript"] as? String ?: "",
+      durationSec = (m["durationSec"] as? Number)?.toInt() ?: 5,
+      sceneVisualRes = DrawableNameMapper.toResId(m["visualResName"] as? String),
+      cameraMovement = m["cameraMovement"] as? String ?: "Slow Push In",
+      mood = m["mood"] as? String ?: "Cinematic"
+    )
+  } ?: emptyList()
+
+  private fun stickerToMap(s: StickerItem): Map<String, Any> = mapOf(
+    "id" to s.id,
+    "label" to s.label.take(60),
+    "emoji" to s.emoji.take(16),
+    "startMs" to s.startMs,
+    "endMs" to s.endMs,
+    "posX" to s.posX.toDouble(),
+    "posY" to s.posY.toDouble(),
+    "scale" to s.scale.toDouble()
+  )
+
+  @Suppress("UNCHECKED_CAST")
+  private fun parseStickers(raw: Any?): List<StickerItem> = (raw as? List<*>)?.mapNotNull { item ->
+    val m = item as? Map<String, Any?> ?: return@mapNotNull null
+    StickerItem(
+      id = m["id"] as? String ?: "stk_${UUID.randomUUID().toString().take(6)}",
+      label = m["label"] as? String ?: "Sticker",
+      emoji = m["emoji"] as? String ?: "✨",
+      startMs = (m["startMs"] as? Number)?.toLong() ?: 0L,
+      endMs = (m["endMs"] as? Number)?.toLong() ?: 4000L,
+      posX = (m["posX"] as? Number)?.toFloat() ?: 0.5f,
+      posY = (m["posY"] as? Number)?.toFloat() ?: 0.35f,
+      scale = (m["scale"] as? Number)?.toFloat() ?: 1.0f
+    )
+  } ?: emptyList()
+
+  private fun keyframeToMap(k: KeyframeItem): Map<String, Any> = mapOf(
+    "id" to k.id,
+    "clipId" to k.clipId,
+    "timeMs" to k.timeMs,
+    "scale" to k.scale.toDouble(),
+    "offsetX" to k.offsetX.toDouble(),
+    "offsetY" to k.offsetY.toDouble(),
+    "opacity" to k.opacity.toDouble()
+  )
+
+  @Suppress("UNCHECKED_CAST")
+  private fun parseKeyframes(raw: Any?): List<KeyframeItem> = (raw as? List<*>)?.mapNotNull { item ->
+    val m = item as? Map<String, Any?> ?: return@mapNotNull null
+    KeyframeItem(
+      id = m["id"] as? String ?: "kf_${UUID.randomUUID().toString().take(6)}",
+      clipId = m["clipId"] as? String ?: "",
+      timeMs = (m["timeMs"] as? Number)?.toLong() ?: 0L,
+      scale = (m["scale"] as? Number)?.toFloat() ?: 1.0f,
+      offsetX = (m["offsetX"] as? Number)?.toFloat() ?: 0f,
+      offsetY = (m["offsetY"] as? Number)?.toFloat() ?: 0f,
+      opacity = (m["opacity"] as? Number)?.toFloat() ?: 1.0f
+    )
+  } ?: emptyList()
+}

@@ -1,0 +1,216 @@
+{
+  "projectId": "gen-lang-client-0048059944",
+  "databaseId": "ai-studio-android-motionla-d24e3dff-7c22-4b53-aaf1-5e9680dfe0a8",
+  "entities": {
+    "AdminRecord": {
+      "description": "Authorized administrator allowlist record keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 254 },
+        "createdAt": { "type": "string", "format": "timestamp" }
+      },
+      "required": ["email", "createdAt"]
+    },
+    "UserProfile": {
+      "description": "Authenticated user account, active license tier, feature permissions, and monthly export quota.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 254 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "photoUrl": { "type": "string", "maxLength": 1000 },
+        "role": { "type": "string", "enum": ["user", "admin"] },
+        "tier": { "type": "string", "enum": ["FREE", "PRO_CREATOR", "STUDIO_ENTERPRISE"] },
+        "active": { "type": "boolean" },
+        "suspended": { "type": "boolean" },
+        "licenseKey": { "type": "string", "maxLength": 64 },
+        "maxDevices": { "type": "integer", "minimum": 1, "maximum": 50 },
+        "exportCountMonth": { "type": "integer", "minimum": 0, "maximum": 100000 },
+        "exportMonthlyLimit": { "type": "integer", "minimum": 0, "maximum": 100000 },
+        "expiryDate": { "type": "string", "maxLength": 32 },
+        "permissions": {
+          "type": "array",
+          "maxItems": 20,
+          "items": { "type": "string" }
+        },
+        "createdAt": { "type": "string", "format": "timestamp" },
+        "updatedAt": { "type": "string", "format": "timestamp" }
+      },
+      "required": [
+        "userId", "email", "displayName", "role", "tier", "active", "suspended",
+        "licenseKey", "maxDevices", "exportCountMonth", "exportMonthlyLimit",
+        "expiryDate", "permissions", "createdAt", "updatedAt"
+      ]
+    },
+    "VideoProject": {
+      "description": "Full editable MOTIONLAB AI video project stored with native Maps and bounded Lists.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 140 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "aspectRatio": { "type": "string", "enum": ["RATIO_16_9", "RATIO_9_16", "RATIO_1_1"] },
+        "resolution": { "type": "string", "enum": ["RES_720P", "RES_1080P", "RES_4K"] },
+        "fps": { "type": "integer", "enum": [24, 30, 60] },
+        "durationMs": { "type": "integer", "minimum": 0, "maximum": 7200000 },
+        "coverResName": { "type": "string", "maxLength": 120 },
+        "coverUri": { "type": "string", "maxLength": 1000 },
+        "activeEffect": { "type": "string", "maxLength": 60 },
+        "activeMask": { "type": "string", "maxLength": 60 },
+        "overlayUri": { "type": "string", "maxLength": 1000 },
+        "overlayOpacity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "archived": { "type": "boolean" },
+        "versionCount": { "type": "integer", "minimum": 0, "maximum": 10000 },
+        "clips": { "type": "array", "maxItems": 200 },
+        "audioTracks": { "type": "array", "maxItems": 100 },
+        "subtitles": { "type": "array", "maxItems": 1000 },
+        "textOverlays": { "type": "array", "maxItems": 200 },
+        "scenes": { "type": "array", "maxItems": 100 },
+        "stickers": { "type": "array", "maxItems": 200 },
+        "keyframes": { "type": "array", "maxItems": 300 },
+        "createdAt": { "type": "string", "format": "timestamp" },
+        "updatedAt": { "type": "string", "format": "timestamp" }
+      },
+      "required": [
+        "userId", "title", "description", "aspectRatio", "resolution", "fps",
+        "durationMs", "coverResName", "archived", "versionCount", "clips",
+        "audioTracks", "subtitles", "textOverlays", "scenes", "stickers",
+        "keyframes", "createdAt", "updatedAt"
+      ]
+    },
+    "ProjectVersionSnapshot": {
+      "description": "Immutable point-in-time version snapshot for restoring a project.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "versionNumber": { "type": "integer", "minimum": 1, "maximum": 10000 },
+        "description": { "type": "string", "maxLength": 300 },
+        "clipCount": { "type": "integer", "minimum": 0, "maximum": 200 },
+        "durationMs": { "type": "integer", "minimum": 0, "maximum": 7200000 },
+        "snapshotTitle": { "type": "string", "maxLength": 140 },
+        "clips": { "type": "array", "maxItems": 200 },
+        "audioTracks": { "type": "array", "maxItems": 100 },
+        "subtitles": { "type": "array", "maxItems": 1000 },
+        "textOverlays": { "type": "array", "maxItems": 200 },
+        "createdAt": { "type": "string", "format": "timestamp" }
+      },
+      "required": [
+        "userId", "projectId", "versionNumber", "description", "clipCount",
+        "durationMs", "snapshotTitle", "clips", "audioTracks", "subtitles",
+        "textOverlays", "createdAt"
+      ]
+    },
+    "MediaAsset": {
+      "description": "Metadata for imported videos, photos, audio tracks, synthesized voiceovers, and SRT files.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 200 },
+        "assetType": { "type": "string", "enum": ["VIDEO", "IMAGE", "AUDIO", "VOICEOVER", "SRT", "PROJECT_PACKAGE"] },
+        "folder": { "type": "string", "maxLength": 80 },
+        "format": { "type": "string", "maxLength": 32 },
+        "durationMs": { "type": "integer", "minimum": 0, "maximum": 7200000 },
+        "sizeBytes": { "type": "integer", "minimum": 0 },
+        "localUri": { "type": "string", "maxLength": 1000 },
+        "mimeType": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "timestamp" }
+      },
+      "required": [
+        "userId", "title", "assetType", "folder", "format",
+        "durationMs", "sizeBytes", "localUri", "mimeType", "createdAt"
+      ]
+    },
+    "ExportJobRecord": {
+      "description": "Verified on-device MP4 render and export history record.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "projectTitle": { "type": "string", "maxLength": 140 },
+        "fileName": { "type": "string", "maxLength": 200 },
+        "resolution": { "type": "string", "maxLength": 32 },
+        "fps": { "type": "integer", "enum": [24, 30, 60] },
+        "burnInSubtitles": { "type": "boolean" },
+        "fileSizeBytes": { "type": "integer", "minimum": 0 },
+        "outputUri": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["COMPLETED", "FAILED", "CANCELLED"] },
+        "createdAt": { "type": "string", "format": "timestamp" }
+      },
+      "required": [
+        "userId", "projectId", "projectTitle", "fileName", "resolution",
+        "fps", "burnInSubtitles", "fileSizeBytes", "outputUri", "status", "createdAt"
+      ]
+    },
+    "LicenseRecord": {
+      "description": "Admin-issued license key record for activating Pro or Studio tiers.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "maxLength": 64 },
+        "tier": { "type": "string", "enum": ["FREE", "PRO_CREATOR", "STUDIO_ENTERPRISE"] },
+        "active": { "type": "boolean" },
+        "maxDevices": { "type": "integer", "minimum": 1, "maximum": 50 },
+        "exportMonthlyLimit": { "type": "integer", "minimum": 0, "maximum": 100000 },
+        "expiryDate": { "type": "string", "maxLength": 32 },
+        "permissions": { "type": "array", "maxItems": 20 },
+        "assignedUserId": { "type": "string", "maxLength": 128 },
+        "assignedEmail": { "type": "string", "maxLength": 254 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "timestamp" },
+        "updatedAt": { "type": "string", "format": "timestamp" }
+      },
+      "required": [
+        "code", "tier", "active", "maxDevices", "exportMonthlyLimit",
+        "expiryDate", "permissions", "assignedUserId", "assignedEmail",
+        "createdBy", "createdAt", "updatedAt"
+      ]
+    },
+    "AuditLogRecord": {
+      "description": "Immutable system and security audit log event.",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 254 },
+        "eventType": { "type": "string", "maxLength": 64 },
+        "description": { "type": "string", "maxLength": 500 },
+        "severity": { "type": "string", "enum": ["NORMAL", "WARNING", "CRITICAL"] },
+        "createdAt": { "type": "string", "format": "timestamp" }
+      },
+      "required": ["actorUid", "actorEmail", "eventType", "description", "severity", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Admin role allowlist keyed by Firebase UID."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Per-user profile, permissions, and license state."
+    },
+    "/users/{userId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/VideoProject" },
+      "description": "User-owned video editing projects."
+    },
+    "/users/{userId}/projects/{projectId}/versions/{versionId}": {
+      "schema": { "$ref": "#/entities/ProjectVersionSnapshot" },
+      "description": "Immutable project version snapshots."
+    },
+    "/users/{userId}/assets/{assetId}": {
+      "schema": { "$ref": "#/entities/MediaAsset" },
+      "description": "User media library asset metadata."
+    },
+    "/users/{userId}/exports/{exportId}": {
+      "schema": { "$ref": "#/entities/ExportJobRecord" },
+      "description": "User video render and export history."
+    },
+    "/licenses/{licenseId}": {
+      "schema": { "$ref": "#/entities/LicenseRecord" },
+      "description": "Admin-managed license keys."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLogRecord" },
+      "description": "Immutable security and usage audit logs."
+    }
+  }
+}

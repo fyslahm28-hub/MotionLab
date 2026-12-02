@@ -1,0 +1,421 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global deny catch-all MUST come first (Zero-Trust Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------------------------------------------------------
+    // Helper Functions
+    // ---------------------------------------------------------
+    function isAuthenticated() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isBootstrapAdmin() {
+      return isAuthenticated()
+        && request.auth.token.email == 'fyslahm28@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin()
+        || (isAuthenticated()
+            && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9._-]+$');
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidTier(t) {
+      return t is string && t in ['FREE', 'PRO_CREATOR', 'STUDIO_ENTERPRISE'];
+    }
+
+    function isValidPermissionsList(perms) {
+      return perms is list
+        && perms.size() <= 20
+        && (perms.size() == 0 || (perms[0] is string && perms[0].size() >= 1 && perms[0].size() <= 64));
+    }
+
+    function isValidMapList(items, maxSize) {
+      return items is list
+        && items.size() <= maxSize
+        && (items.size() == 0 || items[0] is map);
+    }
+
+    function isValidAdminRecord(data) {
+      return data.keys().hasOnly(['email', 'createdAt'])
+        && data.keys().hasAll(['email', 'createdAt'])
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && isValidTimestamp(data.createdAt);
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasOnly([
+          'userId', 'email', 'displayName', 'photoUrl', 'role', 'tier',
+          'active', 'suspended', 'licenseKey', 'maxDevices',
+          'exportCountMonth', 'exportMonthlyLimit', 'expiryDate',
+          'permissions', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'userId', 'email', 'displayName', 'role', 'tier',
+          'active', 'suspended', 'licenseKey', 'maxDevices',
+          'exportCountMonth', 'exportMonthlyLimit', 'expiryDate',
+          'permissions', 'createdAt', 'updatedAt'
+        ])
+        && data.userId == userId
+        && data.email is string && data.email.size() >= 1 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 1000))
+        && data.role is string && data.role in ['user', 'admin']
+        && isValidTier(data.tier)
+        && data.active is bool
+        && data.suspended is bool
+        && data.licenseKey is string && data.licenseKey.size() <= 64
+        && data.maxDevices is int && data.maxDevices >= 1 && data.maxDevices <= 50
+        && data.exportCountMonth is int && data.exportCountMonth >= 0 && data.exportCountMonth <= 100000
+        && data.exportMonthlyLimit is int && data.exportMonthlyLimit >= 0 && data.exportMonthlyLimit <= 100000
+        && data.expiryDate is string && data.expiryDate.size() >= 1 && data.expiryDate.size() <= 32
+        && isValidPermissionsList(data.permissions)
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidProject(data, userId) {
+      return data.keys().hasOnly([
+          'userId', 'title', 'description', 'aspectRatio', 'resolution', 'fps',
+          'durationMs', 'coverResName', 'coverUri', 'activeEffect', 'activeMask',
+          'overlayUri', 'overlayOpacity', 'archived', 'versionCount',
+          'clips', 'audioTracks', 'subtitles', 'textOverlays', 'scenes',
+          'stickers', 'keyframes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'userId', 'title', 'description', 'aspectRatio', 'resolution', 'fps',
+          'durationMs', 'coverResName', 'archived', 'versionCount',
+          'clips', 'audioTracks', 'subtitles', 'textOverlays', 'scenes',
+          'stickers', 'keyframes', 'createdAt', 'updatedAt'
+        ])
+        && data.userId == userId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.description is string && data.description.size() <= 2000
+        && data.aspectRatio is string && data.aspectRatio in ['RATIO_16_9', 'RATIO_9_16', 'RATIO_1_1']
+        && data.resolution is string && data.resolution in ['RES_720P', 'RES_1080P', 'RES_4K']
+        && data.fps is int && data.fps in [24, 30, 60]
+        && data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 7200000
+        && data.coverResName is string && data.coverResName.size() <= 120
+        && (!('coverUri' in data) || (data.coverUri is string && data.coverUri.size() <= 1000))
+        && (!('activeEffect' in data) || (data.activeEffect is string && data.activeEffect.size() <= 60))
+        && (!('activeMask' in data) || (data.activeMask is string && data.activeMask.size() <= 60))
+        && (!('overlayUri' in data) || (data.overlayUri is string && data.overlayUri.size() <= 1000))
+        && (!('overlayOpacity' in data) || (data.overlayOpacity is number && data.overlayOpacity >= 0 && data.overlayOpacity <= 1))
+        && data.archived is bool
+        && data.versionCount is int && data.versionCount >= 0 && data.versionCount <= 10000
+        && isValidMapList(data.clips, 200)
+        && isValidMapList(data.audioTracks, 100)
+        && isValidMapList(data.subtitles, 1000)
+        && isValidMapList(data.textOverlays, 200)
+        && isValidMapList(data.scenes, 100)
+        && isValidMapList(data.stickers, 200)
+        && isValidMapList(data.keyframes, 300)
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidVersionSnapshot(data, userId, projectId) {
+      return data.keys().hasOnly([
+          'userId', 'projectId', 'versionNumber', 'description', 'clipCount',
+          'durationMs', 'snapshotTitle', 'clips', 'audioTracks', 'subtitles',
+          'textOverlays', 'createdAt'
+        ])
+        && data.keys().hasAll([
+          'userId', 'projectId', 'versionNumber', 'description', 'clipCount',
+          'durationMs', 'snapshotTitle', 'clips', 'audioTracks', 'subtitles',
+          'textOverlays', 'createdAt'
+        ])
+        && data.userId == userId
+        && data.projectId == projectId
+        && data.versionNumber is int && data.versionNumber >= 1 && data.versionNumber <= 10000
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 300
+        && data.clipCount is int && data.clipCount >= 0 && data.clipCount <= 200
+        && data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 7200000
+        && data.snapshotTitle is string && data.snapshotTitle.size() >= 1 && data.snapshotTitle.size() <= 140
+        && isValidMapList(data.clips, 200)
+        && isValidMapList(data.audioTracks, 100)
+        && isValidMapList(data.subtitles, 1000)
+        && isValidMapList(data.textOverlays, 200)
+        && isValidTimestamp(data.createdAt);
+    }
+
+    function isValidAsset(data, userId) {
+      return data.keys().hasOnly([
+          'userId', 'title', 'assetType', 'folder', 'format',
+          'durationMs', 'sizeBytes', 'localUri', 'mimeType', 'createdAt'
+        ])
+        && data.keys().hasAll([
+          'userId', 'title', 'assetType', 'folder', 'format',
+          'durationMs', 'sizeBytes', 'localUri', 'mimeType', 'createdAt'
+        ])
+        && data.userId == userId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.assetType is string && data.assetType in ['VIDEO', 'IMAGE', 'AUDIO', 'VOICEOVER', 'SRT', 'PROJECT_PACKAGE']
+        && data.folder is string && data.folder.size() >= 1 && data.folder.size() <= 80
+        && data.format is string && data.format.size() >= 1 && data.format.size() <= 32
+        && data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 7200000
+        && data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 2147483647
+        && data.localUri is string && data.localUri.size() <= 1000
+        && data.mimeType is string && data.mimeType.size() <= 120
+        && isValidTimestamp(data.createdAt);
+    }
+
+    function isValidExportRecord(data, userId) {
+      return data.keys().hasOnly([
+          'userId', 'projectId', 'projectTitle', 'fileName', 'resolution',
+          'fps', 'burnInSubtitles', 'fileSizeBytes', 'outputUri', 'status', 'createdAt'
+        ])
+        && data.keys().hasAll([
+          'userId', 'projectId', 'projectTitle', 'fileName', 'resolution',
+          'fps', 'burnInSubtitles', 'fileSizeBytes', 'outputUri', 'status', 'createdAt'
+        ])
+        && data.userId == userId
+        && data.projectId is string && data.projectId.size() >= 1 && data.projectId.size() <= 128
+        && data.projectTitle is string && data.projectTitle.size() >= 1 && data.projectTitle.size() <= 140
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
+        && data.resolution is string && data.resolution.size() >= 1 && data.resolution.size() <= 32
+        && data.fps is int && data.fps in [24, 30, 60]
+        && data.burnInSubtitles is bool
+        && data.fileSizeBytes is int && data.fileSizeBytes >= 0 && data.fileSizeBytes <= 2147483647
+        && data.outputUri is string && data.outputUri.size() <= 1000
+        && data.status is string && data.status in ['COMPLETED', 'FAILED', 'CANCELLED']
+        && isValidTimestamp(data.createdAt);
+    }
+
+    function isValidLicense(data, licenseId) {
+      return data.keys().hasOnly([
+          'code', 'tier', 'active', 'maxDevices', 'exportMonthlyLimit',
+          'expiryDate', 'permissions', 'assignedUserId', 'assignedEmail',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'code', 'tier', 'active', 'maxDevices', 'exportMonthlyLimit',
+          'expiryDate', 'permissions', 'assignedUserId', 'assignedEmail',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.code == licenseId
+        && data.code is string && data.code.size() >= 4 && data.code.size() <= 64
+        && isValidTier(data.tier)
+        && data.active is bool
+        && data.maxDevices is int && data.maxDevices >= 1 && data.maxDevices <= 50
+        && data.exportMonthlyLimit is int && data.exportMonthlyLimit >= 0 && data.exportMonthlyLimit <= 100000
+        && data.expiryDate is string && data.expiryDate.size() >= 1 && data.expiryDate.size() <= 32
+        && isValidPermissionsList(data.permissions)
+        && data.assignedUserId is string && data.assignedUserId.size() <= 128
+        && data.assignedEmail is string && data.assignedEmail.size() <= 254
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasOnly([
+          'actorUid', 'actorEmail', 'eventType', 'description', 'severity', 'createdAt'
+        ])
+        && data.keys().hasAll([
+          'actorUid', 'actorEmail', 'eventType', 'description', 'severity', 'createdAt'
+        ])
+        && data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128
+        && data.actorEmail is string && data.actorEmail.size() <= 254
+        && data.eventType is string && data.eventType.size() >= 1 && data.eventType.size() <= 64
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 500
+        && data.severity is string && data.severity in ['NORMAL', 'WARNING', 'CRITICAL']
+        && isValidTimestamp(data.createdAt);
+    }
+
+    function isValidOwnerLicenseClaim(userId) {
+      let lic = get(/databases/$(database)/documents/licenses/$(incoming().licenseKey)).data;
+      return incoming().diff(existing()).affectedKeys().hasOnly([
+          'licenseKey', 'tier', 'maxDevices', 'exportMonthlyLimit',
+          'expiryDate', 'permissions', 'active', 'updatedAt'
+        ])
+        && incoming().licenseKey is string && incoming().licenseKey.size() >= 4 && incoming().licenseKey.size() <= 64
+        && exists(/databases/$(database)/documents/licenses/$(incoming().licenseKey))
+        && lic.active == true
+        && (lic.assignedUserId == '' || lic.assignedUserId == userId)
+        && incoming().tier == lic.tier
+        && incoming().maxDevices == lic.maxDevices
+        && incoming().exportMonthlyLimit == lic.exportMonthlyLimit
+        && incoming().expiryDate == lic.expiryDate
+        && incoming().permissions == lic.permissions
+        && incoming().active == true
+        && incoming().role == existing().role
+        && incoming().suspended == existing().suspended;
+    }
+
+    // ---------------------------------------------------------
+    // 1. Admin Allowlist
+    // ---------------------------------------------------------
+    match /admins/{adminUid} {
+      allow get: if isOwner(adminUid) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(adminUid) && isValidAdminRecord(incoming());
+      allow update: if false;
+      allow delete: if isAdmin() && adminUid != request.auth.uid;
+    }
+
+    // ---------------------------------------------------------
+    // 2. User Profiles & Subcollections
+    // ---------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && (
+          isAdmin()
+          || (
+            isOwner(userId)
+            && incoming().role == 'user'
+            && incoming().tier == 'FREE'
+            && incoming().suspended == false
+            && incoming().active == true
+            && incoming().licenseKey == ''
+            && incoming().maxDevices <= 3
+            && incoming().exportCountMonth == 0
+            && incoming().exportMonthlyLimit <= 25
+          )
+        );
+
+      allow update: if isValidUserProfile(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && (
+          isAdmin()
+          || (
+            isOwner(userId)
+            && existing().suspended == false
+            && (
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'exportCountMonth', 'updatedAt'])
+                && incoming().exportCountMonth >= existing().exportCountMonth
+                && incoming().exportCountMonth <= existing().exportCountMonth + 1
+                && incoming().role == existing().role
+                && incoming().tier == existing().tier
+              )
+              || isValidOwnerLicenseClaim(userId)
+            )
+          )
+        );
+
+      allow delete: if isAdmin();
+
+      // Projects Subcollection
+      match /projects/{projectId} {
+        allow get, list: if isOwner(userId) || isAdmin();
+        allow create: if isOwner(userId)
+          && isValidId(projectId)
+          && isValidProject(incoming(), userId);
+        allow update: if isOwner(userId)
+          && isValidProject(incoming(), userId)
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt;
+        allow delete: if isOwner(userId) || isAdmin();
+
+        // Immutable Version Snapshots
+        match /versions/{versionId} {
+          allow get, list: if isOwner(userId) || isAdmin();
+          allow create: if isOwner(userId)
+            && isValidId(versionId)
+            && isValidVersionSnapshot(incoming(), userId, projectId);
+          allow update: if false;
+          allow delete: if isOwner(userId) || isAdmin();
+        }
+      }
+
+      // Media Assets Subcollection
+      match /assets/{assetId} {
+        allow get, list: if isOwner(userId) || isAdmin();
+        allow create: if isOwner(userId)
+          && isValidId(assetId)
+          && isValidAsset(incoming(), userId);
+        allow update: if isOwner(userId)
+          && isValidAsset(incoming(), userId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'folder'])
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt;
+        allow delete: if isOwner(userId) || isAdmin();
+      }
+
+      // Export History Subcollection
+      match /exports/{exportId} {
+        allow get, list: if isOwner(userId) || isAdmin();
+        allow create: if isOwner(userId)
+          && isValidId(exportId)
+          && isValidExportRecord(incoming(), userId);
+        allow update: if false;
+        allow delete: if isOwner(userId) || isAdmin();
+      }
+    }
+
+    // ---------------------------------------------------------
+    // 3. Admin-Managed Licenses
+    // ---------------------------------------------------------
+    match /licenses/{licenseId} {
+      allow get: if isAuthenticated();
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(licenseId)
+        && isValidLicense(incoming(), licenseId);
+      allow update: if isValidLicense(incoming(), licenseId)
+        && incoming().code == existing().code
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && (
+          isAdmin()
+          || (
+            isAuthenticated()
+            && existing().active == true
+            && existing().assignedUserId == ''
+            && incoming().diff(existing()).affectedKeys().hasOnly(['assignedUserId', 'assignedEmail', 'updatedAt'])
+            && incoming().assignedUserId == request.auth.uid
+            && incoming().assignedEmail == (request.auth.token.email != null ? request.auth.token.email : '')
+          )
+        );
+      allow delete: if isAdmin();
+    }
+
+    // ---------------------------------------------------------
+    // 4. Immutable Audit Logs
+    // ---------------------------------------------------------
+    match /auditLogs/{logId} {
+      allow get: if isAdmin() || (isAuthenticated() && existing().actorUid == request.auth.uid);
+      allow list: if isAdmin() || (isAuthenticated() && existing().actorUid == request.auth.uid);
+      allow create: if isAuthenticated()
+        && isValidId(logId)
+        && isValidAuditLog(incoming())
+        && incoming().actorUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+  }
+}

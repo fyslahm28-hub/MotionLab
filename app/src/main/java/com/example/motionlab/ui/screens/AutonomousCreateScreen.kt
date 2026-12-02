@@ -1,0 +1,294 @@
+package com.example.motionlab.ui.screens
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.motionlab.model.*
+import com.example.motionlab.ui.theme.*
+import com.example.motionlab.viewmodel.MotionLabViewModel
+import com.example.motionlab.viewmodel.ScreenDestination
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AutonomousCreateScreen(
+  viewModel: MotionLabViewModel
+) {
+  val job by viewModel.productionJob.collectAsState()
+  val isPaused by viewModel.isProductionPaused.collectAsState()
+
+  var prompt by remember { mutableStateOf("Create a 30-second motivational Bengali short video about overcoming adversity with cinematic mountain visuals") }
+  var language by remember { mutableStateOf("Bengali") }
+  var style by remember { mutableStateOf("Cinematic Documentary") }
+  var durationSec by remember { mutableIntStateOf(30) }
+  var aspectRatio by remember { mutableStateOf(AspectRatio.RATIO_9_16) }
+  var voiceGender by remember { mutableStateOf("Male") }
+  var includeSubtitles by remember { mutableStateOf(true) }
+
+  BackHandler { viewModel.navigateTo(ScreenDestination.HOME) }
+
+  val isRunning = job != null &&
+    job?.status != ProductionStatus.IDLE &&
+    job?.status != ProductionStatus.COMPLETED &&
+    job?.status != ProductionStatus.FAILED
+
+  Scaffold(
+    containerColor = MotionLabBackground,
+    topBar = {
+      TopAppBar(
+        title = {
+          Column {
+            Text("Autonomous AI Director", color = MotionLabTextMain, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Text("Powered by Gemini (${com.example.motionlab.service.GeminiAiService.MODEL_NAME}) + Android TTS", color = MotionLabAccent, fontSize = 10.sp)
+          }
+        },
+        navigationIcon = {
+          IconButton(onClick = { viewModel.navigateTo(ScreenDestination.HOME) }) {
+            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = MotionLabTextMain)
+          }
+        },
+        colors = TopAppBarDefaults.topAppBarColors(containerColor = MotionLabSurface)
+      )
+    }
+  ) { padding ->
+    LazyColumn(
+      modifier = Modifier
+        .fillMaxSize()
+        .padding(padding),
+      contentPadding = PaddingValues(16.dp),
+      verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+      item {
+        Surface(
+          shape = RoundedCornerShape(18.dp),
+          color = MotionLabSurface,
+          modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MotionLabBorder, RoundedCornerShape(18.dp))
+        ) {
+          Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("Creative Video Brief", color = MotionLabAccent, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            OutlinedTextField(
+              value = prompt,
+              onValueChange = { prompt = it },
+              label = { Text("Describe the video you want MOTIONLAB AI to direct") },
+              minLines = 3,
+              maxLines = 5,
+              enabled = !isRunning,
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("ai_create_prompt_input")
+            )
+
+            Text("Language", color = MotionLabTextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+              listOf("Bengali", "English", "Hindi", "Spanish").forEach { lang ->
+                FilterChip(selected = language == lang, onClick = { if (!isRunning) language = lang }, label = { Text(lang, fontSize = 12.sp) })
+              }
+            }
+
+            Text("Aspect Ratio & Duration", color = MotionLabTextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+              AspectRatio.entries.forEach { ar ->
+                FilterChip(selected = aspectRatio == ar, onClick = { if (!isRunning) aspectRatio = ar }, label = { Text(ar.label, fontSize = 12.sp) })
+              }
+              listOf(15, 30, 45, 60).forEach { sec ->
+                FilterChip(selected = durationSec == sec, onClick = { if (!isRunning) durationSec = sec }, label = { Text("${sec}s", fontSize = 12.sp) })
+              }
+            }
+
+            Text("Style & Voice", color = MotionLabTextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+              listOf("Cinematic Documentary", "Motivational Short", "Fast Tech Reel", "Educational").forEach { st ->
+                FilterChip(selected = style == st, onClick = { if (!isRunning) style = st }, label = { Text(st, fontSize = 11.sp) })
+              }
+            }
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("Male", "Female").forEach { g ->
+                  FilterChip(selected = voiceGender == g, onClick = { if (!isRunning) voiceGender = g }, label = { Text("$g Voice", fontSize = 11.sp) })
+                }
+              }
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("SRT", color = MotionLabTextSecondary, fontSize = 12.sp)
+                Spacer(modifier = Modifier.width(4.dp))
+                Switch(checked = includeSubtitles, onCheckedChange = { if (!isRunning) includeSubtitles = it })
+              }
+            }
+
+            if (!isRunning) {
+              Button(
+                onClick = {
+                  viewModel.startAutonomousProduction(
+                    CreativeBrief(
+                      prompt = prompt,
+                      language = language,
+                      style = style,
+                      durationSeconds = durationSec,
+                      aspectRatio = aspectRatio,
+                      voiceGender = voiceGender,
+                      includeSubtitles = includeSubtitles
+                    )
+                  )
+                },
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .height(50.dp)
+                  .testTag("start_autonomous_production_button"),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = MotionLabPrimary)
+              ) {
+                Icon(Icons.Filled.AutoAwesome, contentDescription = null)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Direct Autonomous Video with Gemini", fontWeight = FontWeight.Bold)
+              }
+            } else {
+              Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                  onClick = { viewModel.togglePauseProduction() },
+                  modifier = Modifier.weight(1f)
+                ) {
+                  Icon(if (isPaused) Icons.Filled.PlayArrow else Icons.Filled.Pause, contentDescription = null, tint = MotionLabAccent)
+                  Spacer(modifier = Modifier.width(6.dp))
+                  Text(if (isPaused) "Resume" else "Pause", color = MotionLabAccent)
+                }
+                OutlinedButton(
+                  onClick = { viewModel.cancelAutonomousProduction() },
+                  modifier = Modifier.weight(1f),
+                  colors = ButtonDefaults.outlinedButtonColors(contentColor = MotionLabError)
+                ) {
+                  Icon(Icons.Filled.Stop, contentDescription = null)
+                  Spacer(modifier = Modifier.width(6.dp))
+                  Text("Cancel")
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Live Production Job Progress & Logs
+      job?.let { currentJob ->
+        item {
+          Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = MotionLabSurface,
+            modifier = Modifier
+              .fillMaxWidth()
+              .border(
+                1.dp,
+                when (currentJob.status) {
+                  ProductionStatus.COMPLETED -> MotionLabAccent
+                  ProductionStatus.FAILED -> MotionLabError
+                  else -> MotionLabBorder
+                },
+                RoundedCornerShape(18.dp)
+              )
+          ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Text(
+                  text = if (isPaused) "PAUSED" else currentJob.status.name.replace('_', ' '),
+                  color = if (currentJob.status == ProductionStatus.FAILED) MotionLabError else MotionLabAccent,
+                  fontWeight = FontWeight.ExtraBold,
+                  fontSize = 12.sp
+                )
+                Text("${(currentJob.progressPercent * 100).toInt()}%", color = MotionLabTextMain, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+              }
+
+              LinearProgressIndicator(
+                progress = { currentJob.progressPercent.coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth().height(6.dp),
+                color = if (currentJob.status == ProductionStatus.FAILED) MotionLabError else MotionLabAccent,
+                trackColor = MotionLabElevated
+              )
+
+              Text(currentJob.currentMessage, color = MotionLabTextMain, fontSize = 12.sp)
+
+              currentJob.steps.forEach { st ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                  Icon(
+                    imageVector = when {
+                      st.isCompleted -> Icons.Filled.CheckCircle
+                      st.isCurrent -> Icons.Filled.Autorenew
+                      else -> Icons.Filled.RadioButtonUnchecked
+                    },
+                    contentDescription = null,
+                    tint = when {
+                      st.isCompleted -> MotionLabAccent
+                      st.isCurrent -> MotionLabGold
+                      else -> MotionLabTextMuted
+                    },
+                    modifier = Modifier.size(16.dp)
+                  )
+                  Spacer(modifier = Modifier.width(8.dp))
+                  Column {
+                    Text(st.title, color = MotionLabTextMain, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text(st.outputSummary ?: st.detail, color = MotionLabTextMuted, fontSize = 10.sp)
+                  }
+                }
+              }
+
+              if (currentJob.status == ProductionStatus.COMPLETED && currentJob.generatedProject != null) {
+                Button(
+                  onClick = { viewModel.navigateTo(ScreenDestination.EDITOR) },
+                  modifier = Modifier.fillMaxWidth().testTag("open_generated_project_button"),
+                  colors = ButtonDefaults.buttonColors(containerColor = MotionLabPrimary)
+                ) {
+                  Icon(Icons.Filled.MovieCreation, contentDescription = null)
+                  Spacer(modifier = Modifier.width(8.dp))
+                  Text("Open '${currentJob.generatedProject.title}' in Editor", fontWeight = FontWeight.Bold)
+                }
+              }
+            }
+          }
+        }
+
+        if (currentJob.logOutput.isNotEmpty()) {
+          item {
+            Text("Execution Log", color = MotionLabTextSecondary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+          }
+          items(currentJob.logOutput) { line ->
+            Text(
+              text = line,
+              color = if (line.startsWith("[ERROR]")) MotionLabError else MotionLabTextMuted,
+              fontSize = 11.sp,
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(MotionLabSurface)
+                .padding(horizontal = 10.dp, vertical = 6.dp)
+            )
+          }
+        }
+      }
+    }
+  }
+}

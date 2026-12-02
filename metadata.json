@@ -1,0 +1,6 @@
+{
+  "name": "MOTIONLAB AI",
+  "description": "Mobile-First Autonomous AI Video Production & Professional Editing Studio. Create. Edit. Direct. Automatically.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

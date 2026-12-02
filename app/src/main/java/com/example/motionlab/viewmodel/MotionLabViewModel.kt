@@ -1,0 +1,1298 @@
+package com.example.motionlab.viewmodel
+
+import android.content.Context
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.R
+import com.example.motionlab.data.FirestoreRepository
+import com.example.motionlab.engine.ProjectEngine
+import com.example.motionlab.engine.SampleData
+import com.example.motionlab.model.*
+import com.example.motionlab.service.*
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.UUID
+
+enum class ScreenDestination {
+  HOME,
+  EDITOR,
+  AI_CREATE_AGENT,
+  AUDIO_SRT_STUDIO,
+  AI_CODE_BRIDGE,
+  ASSET_LIBRARY,
+  TEMPLATES,
+  ADMIN_LICENSE
+}
+
+enum class ActiveEditorTool {
+  NONE,
+  TRIM,
+  AUDIO,
+  TEXT,
+  SUBTITLES,
+  STICKERS,
+  EFFECTS,
+  TRANSITIONS,
+  FILTERS,
+  OVERLAY,
+  ANIMATION,
+  KEYFRAMES,
+  SPEED,
+  CROP,
+  MASK,
+  ADJUST,
+  COVER,
+  VERSIONS
+}
+
+class MotionLabViewModel(
+  private val appContext: Context,
+  private val repository: FirestoreRepository,
+  val geminiAi: GeminiAiService,
+  val ttsEngine: RealTtsEngine,
+  val audioPlayer: AudioPlaybackEngine,
+  val productionAgent: AiProductionAgentService,
+  val audioSrtService: AudioSrtService,
+  val codeBridge: CodeBridgeService,
+  val qualityInspector: QualityInspectorService,
+  val exportRenderer: ExportRenderService,
+  val licenseService: LicenseService
+) : ViewModel() {
+
+  private val projectEngine = ProjectEngine(SampleData.sampleMountainProject)
+
+  // --- Navigation & Editor Chrome ---
+  private val _currentScreen = MutableStateFlow(ScreenDestination.HOME)
+  val currentScreen: StateFlow<ScreenDestination> = _currentScreen.asStateFlow()
+
+  private val _activeTool = MutableStateFlow(ActiveEditorTool.NONE)
+  val activeTool: StateFlow<ActiveEditorTool> = _activeTool.asStateFlow()
+
+  private val _isFullscreenPreview = MutableStateFlow(false)
+  val isFullscreenPreview: StateFlow<Boolean> = _isFullscreenPreview.asStateFlow()
+
+  private val _snackbarMessage = MutableStateFlow<String?>(null)
+  val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
+
+  private val _firestoreError = MutableStateFlow<String?>(null)
+  val firestoreError: StateFlow<String?> = _firestoreError.asStateFlow()
+
+  // --- Active Editor Project & Playback ---
+  private val _activeProject = MutableStateFlow(projectEngine.currentProject)
+  val activeProject: StateFlow<MotionLabProject> = _activeProject.asStateFlow()
+
+  private val _selectedClipId = MutableStateFlow<String?>(projectEngine.currentProject.videoClips.firstOrNull()?.id)
+  val selectedClipId: StateFlow<String?> = _selectedClipId.asStateFlow()
+
+  private val _currentPlayheadMs = MutableStateFlow(0L)
+  val currentPlayheadMs: StateFlow<Long> = _currentPlayheadMs.asStateFlow()
+
+  private val _isPlaying = MutableStateFlow(false)
+  val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
+
+  private val _canUndo = MutableStateFlow(false)
+  val canUndo: StateFlow<Boolean> = _canUndo.asStateFlow()
+
+  private val _canRedo = MutableStateFlow(false)
+  val canRedo: StateFlow<Boolean> = _canRedo.asStateFlow()
+
+  private val _isSavingProject = MutableStateFlow(false)
+  val isSavingProject: StateFlow<Boolean> = _isSavingProject.asStateFlow()
+
+  // --- Realtime Firestore Data Streams (Two-Tier CancellationException Unwrapping) ---
+  private val _licenseState = MutableStateFlow(LicenseState())
+  val licenseState: StateFlow<LicenseState> = _licenseState.asStateFlow()
+
+  private val _projects = MutableStateFlow<List<MotionLabProject>>(emptyList())
+  val projects: StateFlow<List<MotionLabProject>> = _projects.asStateFlow()
+
+  private val _projectVersions = MutableStateFlow<List<ProjectVersion>>(emptyList())
+  val projectVersions: StateFlow<List<ProjectVersion>> = _projectVersions.asStateFlow()
+
+  private val _assets = MutableStateFlow<List<MediaAssetRecord>>(emptyList())
+  val assets: StateFlow<List<MediaAssetRecord>> = _assets.asStateFlow()
+
+  private val _exports = MutableStateFlow<List<ExportJobRecord>>(emptyList())
+  val exports: StateFlow<List<ExportJobRecord>> = _exports.asStateFlow()
+
+  private val _managedLicenses = MutableStateFlow<List<ManagedLicenseRecord>>(emptyList())
+  val managedLicenses: StateFlow<List<ManagedLicenseRecord>> = _managedLicenses.asStateFlow()
+
+  private val _auditLogs = MutableStateFlow<List<AuditLogEntry>>(emptyList())
+  val auditLogs: StateFlow<List<AuditLogEntry>> = _auditLogs.asStateFlow()
+
+  // --- AI Assistant, Production Agent, Code Bridge, Quality, Export ---
+  private val _showAiAssistant = MutableStateFlow(false)
+  val showAiAssistant: StateFlow<Boolean> = _showAiAssistant.asStateFlow()
+
+  private val _isAiAssistantBusy = MutableStateFlow(false)
+  val isAiAssistantBusy: StateFlow<Boolean> = _isAiAssistantBusy.asStateFlow()
+
+  private val _aiAssistantHistory = MutableStateFlow<List<Pair<String, AiAssistantCommandResult>>>(emptyList())
+  val aiAssistantHistory: StateFlow<List<Pair<String, AiAssistantCommandResult>>> = _aiAssistantHistory.asStateFlow()
+
+  private val _productionJob = MutableStateFlow<ProductionJob?>(null)
+  val productionJob: StateFlow<ProductionJob?> = _productionJob.asStateFlow()
+
+  private val _isProductionPaused = MutableStateFlow(false)
+  val isProductionPaused: StateFlow<Boolean> = _isProductionPaused.asStateFlow()
+
+  private val _codeBridgeState = MutableStateFlow(
+    CodeCompositionState(rawCode = codeBridge.getSampleRemotionCode())
+  )
+  val codeBridgeState: StateFlow<CodeCompositionState> = _codeBridgeState.asStateFlow()
+
+  private val _isAudioStudioBusy = MutableStateFlow(false)
+  val isAudioStudioBusy: StateFlow<Boolean> = _isAudioStudioBusy.asStateFlow()
+
+  private val _qualityReport = MutableStateFlow<QualityInspectionReport?>(null)
+  val qualityReport: StateFlow<QualityInspectionReport?> = _qualityReport.asStateFlow()
+
+  private val _showExportDialog = MutableStateFlow(false)
+  val showExportDialog: StateFlow<Boolean> = _showExportDialog.asStateFlow()
+
+  private val _exportJobState = MutableStateFlow(ExportJobState())
+  val exportJobState: StateFlow<ExportJobState> = _exportJobState.asStateFlow()
+
+  private var playbackJob: Job? = null
+  private var autoSaveJob: Job? = null
+  private var versionsListenerJob: Job? = null
+  private var adminListenersJob: Job? = null
+  private var productionCoroutineJob: Job? = null
+  private var exportCoroutineJob: Job? = null
+  private var hasSeededInitialProject = false
+
+  init {
+    startPlaybackTicker()
+    bootstrapUserAndStreams()
+  }
+
+  private fun bootstrapUserAndStreams() {
+    viewModelScope.launch {
+      val profileRes = repository.ensureUserProfile()
+      if (profileRes.isSuccess) {
+        val state = profileRes.getOrThrow()
+        _licenseState.value = state
+        startAdminOrScopedAuditStream(state.isAdmin)
+      } else {
+        _firestoreError.value = profileRes.exceptionOrNull()?.localizedMessage
+          ?: "Could not initialize user profile in Firestore."
+      }
+      startRealtimeObservers()
+    }
+  }
+
+  private fun startRealtimeObservers() {
+    // 1. User Profile
+    viewModelScope.launch {
+      repository.observeUserProfile()
+        .catch { err -> handleStreamFailure("profile", err) }
+        .collect { profile ->
+          val prevAdmin = _licenseState.value.isAdmin
+          _licenseState.value = profile
+          if (profile.isAdmin != prevAdmin) {
+            startAdminOrScopedAuditStream(profile.isAdmin)
+          }
+        }
+    }
+
+    // 2. Projects
+    viewModelScope.launch {
+      repository.observeProjects()
+        .catch { err -> handleStreamFailure("projects", err) }
+        .collect { list ->
+          _projects.value = list
+          if (list.isNotEmpty() && !hasSeededInitialProject) {
+            hasSeededInitialProject = true
+            loadProjectIntoEditor(list.first(), navigate = false)
+          } else if (list.isEmpty() && !hasSeededInitialProject) {
+            hasSeededInitialProject = true
+            val starter = SampleData.sampleMountainProject.copy(
+              id = "proj_${System.currentTimeMillis()}",
+              createdAt = System.currentTimeMillis(),
+              updatedAt = System.currentTimeMillis()
+            )
+            loadProjectIntoEditor(starter, navigate = false)
+            saveActiveProjectToCloud(forceCreate = true)
+          }
+        }
+    }
+
+    // 3. Assets
+    viewModelScope.launch {
+      repository.observeAssets()
+        .catch { err -> handleStreamFailure("assets", err) }
+        .collect { _assets.value = it }
+    }
+
+    // 4. Exports
+    viewModelScope.launch {
+      repository.observeExports()
+        .catch { err -> handleStreamFailure("exports", err) }
+        .collect { _exports.value = it }
+    }
+  }
+
+  private fun startAdminOrScopedAuditStream(isAdmin: Boolean) {
+    adminListenersJob?.cancel()
+    adminListenersJob = viewModelScope.launch {
+      launch {
+        repository.observeAuditLogs(isAdmin)
+          .catch { err -> handleStreamFailure("audit logs", err) }
+          .collect { _auditLogs.value = it }
+      }
+      if (isAdmin) {
+        launch {
+          repository.observeManagedLicenses()
+            .catch { err -> handleStreamFailure("licenses", err) }
+            .collect { _managedLicenses.value = it }
+        }
+      } else {
+        _managedLicenses.value = emptyList()
+      }
+    }
+  }
+
+  private fun observeVersionsFor(projectId: String) {
+    versionsListenerJob?.cancel()
+    versionsListenerJob = viewModelScope.launch {
+      repository.observeProjectVersions(projectId)
+        .catch { err -> handleStreamFailure("versions", err) }
+        .collect { _projectVersions.value = it }
+    }
+  }
+
+  private fun handleStreamFailure(label: String, error: Throwable) {
+    val firestoreError = generateSequence(error) { it.cause }
+      .filterIsInstance<FirebaseFirestoreException>()
+      .firstOrNull()
+    if (firestoreError == null && error is CancellationException) throw error
+    val root = firestoreError ?: error
+    _firestoreError.value = "Failed to sync $label: ${root.localizedMessage ?: "Permission or network error"}"
+  }
+
+  // ------------------------------------------------------------------
+  // Playback & Synchronized MediaPlayer
+  // ------------------------------------------------------------------
+  private fun startPlaybackTicker() {
+    playbackJob?.cancel()
+    playbackJob = viewModelScope.launch {
+      while (true) {
+        if (_isPlaying.value) {
+          val proj = _activeProject.value
+          val next = _currentPlayheadMs.value + 50L
+          if (next >= proj.durationMs) {
+            _currentPlayheadMs.value = 0L
+            _isPlaying.value = false
+            audioPlayer.stopAll()
+          } else {
+            _currentPlayheadMs.value = next
+            val allMuted = proj.audioTracks.all { it.isMuted }
+            audioPlayer.syncPlayback(proj.audioTracks, next, isPlaying = true, globalMuted = allMuted)
+          }
+        }
+        delay(50L)
+      }
+    }
+  }
+
+  fun togglePlayback() {
+    val next = !_isPlaying.value
+    _isPlaying.value = next
+    if (!next) {
+      audioPlayer.pauseAll()
+    } else {
+      val proj = _activeProject.value
+      audioPlayer.syncPlayback(proj.audioTracks, _currentPlayheadMs.value, true, proj.audioTracks.all { it.isMuted })
+    }
+  }
+
+  fun seekTo(ms: Long) {
+    val clamped = ms.coerceIn(0L, _activeProject.value.durationMs.coerceAtLeast(1000L))
+    _currentPlayheadMs.value = clamped
+    if (_isPlaying.value) {
+      val proj = _activeProject.value
+      audioPlayer.syncPlayback(proj.audioTracks, clamped, true, proj.audioTracks.all { it.isMuted })
+    }
+  }
+
+  fun navigateTo(screen: ScreenDestination) {
+    _currentScreen.value = screen
+    if (screen != ScreenDestination.EDITOR) {
+      _isPlaying.value = false
+      audioPlayer.pauseAll()
+      ttsEngine.stopPreview()
+    }
+  }
+
+  fun setActiveTool(tool: ActiveEditorTool) {
+    _activeTool.value = if (_activeTool.value == tool) ActiveEditorTool.NONE else tool
+  }
+
+  fun toggleFullscreenPreview() {
+    _isFullscreenPreview.value = !_isFullscreenPreview.value
+  }
+
+  fun toggleAiAssistant() {
+    _showAiAssistant.value = !_showAiAssistant.value
+  }
+
+  fun showSnackbar(msg: String) {
+    _snackbarMessage.value = msg
+  }
+
+  fun clearSnackbar() {
+    _snackbarMessage.value = null
+  }
+
+  fun clearFirestoreError() {
+    _firestoreError.value = null
+  }
+
+  // ------------------------------------------------------------------
+  // Project CRUD, Autosave & Version Snapshots
+  // ------------------------------------------------------------------
+  fun loadProjectIntoEditor(project: MotionLabProject, navigate: Boolean = true) {
+    _isPlaying.value = false
+    audioPlayer.stopAll()
+    projectEngine.loadProject(project)
+    _activeProject.value = projectEngine.currentProject
+    _selectedClipId.value = projectEngine.currentProject.videoClips.firstOrNull()?.id
+    _currentPlayheadMs.value = 0L
+    syncUndoRedoFlags()
+    observeVersionsFor(projectEngine.currentProject.id)
+    if (navigate) {
+      _currentScreen.value = ScreenDestination.EDITOR
+    }
+  }
+
+  fun createNewBlankProject(title: String = "New MotionLab Project", aspect: AspectRatio = AspectRatio.RATIO_16_9) {
+    val newProj = MotionLabProject(
+      id = "proj_${System.currentTimeMillis()}",
+      title = title.ifBlank { "Untitled Project" }.take(140),
+      description = "Created on Android in MOTIONLAB AI Studio",
+      aspectRatio = aspect,
+      resolution = ExportResolution.RES_1080P,
+      fps = 30,
+      durationMs = 5000L,
+      videoClips = listOf(
+        VideoClip(
+          id = "clip_${UUID.randomUUID().toString().take(6)}",
+          name = "Starter Scene",
+          thumbnailRes = R.drawable.sample_scenic_mountain,
+          durationMs = 5000L
+        )
+      ),
+      coverDrawableRes = R.drawable.sample_scenic_mountain,
+      coverResName = "sample_scenic_mountain",
+      createdAt = System.currentTimeMillis(),
+      updatedAt = System.currentTimeMillis()
+    )
+    loadProjectIntoEditor(newProj, navigate = true)
+    saveActiveProjectToCloud(forceCreate = true)
+    showSnackbar("Created '${newProj.title}' & synced to Firestore")
+  }
+
+  fun createProjectFromTemplate(template: MotionLabProject) {
+    val cloned = template.copy(
+      id = "proj_${System.currentTimeMillis()}",
+      title = "${template.title} Copy",
+      createdAt = System.currentTimeMillis(),
+      updatedAt = System.currentTimeMillis()
+    )
+    loadProjectIntoEditor(cloned, navigate = true)
+    saveActiveProjectToCloud(forceCreate = true)
+    showSnackbar("Template '${template.title}' cloned to your cloud workspace")
+  }
+
+  fun duplicateProject(project: MotionLabProject) {
+    val copy = project.copy(
+      id = "proj_${System.currentTimeMillis()}",
+      title = "${project.title} (Copy)".take(140),
+      createdAt = System.currentTimeMillis(),
+      updatedAt = System.currentTimeMillis()
+    )
+    viewModelScope.launch {
+      val res = repository.saveProject(copy, forceCreate = true)
+      if (res.isSuccess) showSnackbar("Duplicated '${project.title}'")
+      else showSnackbar("Duplicate failed: ${res.exceptionOrNull()?.localizedMessage}")
+    }
+  }
+
+  fun renameProjectById(project: MotionLabProject, newTitle: String) {
+    val clean = newTitle.trim().take(140)
+    if (clean.isBlank()) return
+    if (project.id == _activeProject.value.id) {
+      applyEngineEdit { renameProject(clean) }
+    } else {
+      viewModelScope.launch {
+        repository.saveProject(project.copy(title = clean, updatedAt = System.currentTimeMillis()))
+        showSnackbar("Renamed project to '$clean'")
+      }
+    }
+  }
+
+  fun toggleArchiveProject(project: MotionLabProject) {
+    val next = project.copy(isArchived = !project.isArchived, updatedAt = System.currentTimeMillis())
+    if (project.id == _activeProject.value.id) {
+      applyEngineEdit { toggleArchive() }
+    } else {
+      viewModelScope.launch {
+        repository.saveProject(next)
+        showSnackbar(if (next.isArchived) "Archived '${project.title}'" else "Restored '${project.title}'")
+      }
+    }
+  }
+
+  fun deleteProject(projectId: String) {
+    viewModelScope.launch {
+      val res = repository.deleteProject(projectId)
+      if (res.isSuccess) {
+        showSnackbar("Deleted project permanently")
+      } else {
+        showSnackbar("Delete failed: ${res.exceptionOrNull()?.localizedMessage}")
+      }
+    }
+  }
+
+  fun saveVersionSnapshot(description: String) {
+    val proj = _activeProject.value
+    val nextNum = (proj.versionCount + 1).coerceAtLeast(1)
+    viewModelScope.launch {
+      val snapRes = repository.createProjectVersionSnapshot(proj, nextNum, description)
+      if (snapRes.isSuccess) {
+        applyEngineEdit { applyExternalMutation(currentProject.copy(versionCount = nextNum)) }
+        showSnackbar("Saved Version v$nextNum to Firestore")
+      } else {
+        showSnackbar("Version save failed: ${snapRes.exceptionOrNull()?.localizedMessage}")
+      }
+    }
+  }
+
+  fun restoreProjectVersion(version: ProjectVersion) {
+    applyEngineEdit { restoreVersion(version) }
+    showSnackbar("Restored snapshot v${version.versionNumber}: ${version.description}")
+  }
+
+  private fun applyEngineEdit(block: ProjectEngine.() -> MotionLabProject) {
+    val updated = projectEngine.block()
+    _activeProject.value = updated
+    if (_selectedClipId.value == null || updated.videoClips.none { it.id == _selectedClipId.value }) {
+      _selectedClipId.value = updated.videoClips.firstOrNull()?.id
+    }
+    syncUndoRedoFlags()
+    scheduleAutoSave()
+  }
+
+  private fun syncUndoRedoFlags() {
+    _canUndo.value = projectEngine.canUndo
+    _canRedo.value = projectEngine.canRedo
+  }
+
+  private fun scheduleAutoSave() {
+    autoSaveJob?.cancel()
+    autoSaveJob = viewModelScope.launch {
+      delay(900L)
+      saveActiveProjectToCloud(forceCreate = false)
+    }
+  }
+
+  fun saveActiveProjectToCloud(forceCreate: Boolean = false) {
+    val proj = _activeProject.value
+    viewModelScope.launch {
+      _isSavingProject.value = true
+      val res = repository.saveProject(proj, forceCreate = forceCreate)
+      _isSavingProject.value = false
+      if (res.isFailure) {
+        _firestoreError.value = "Autosave error: ${res.exceptionOrNull()?.localizedMessage}"
+      }
+    }
+  }
+
+  fun undo() {
+    _activeProject.value = projectEngine.undo()
+    syncUndoRedoFlags()
+    scheduleAutoSave()
+  }
+
+  fun redo() {
+    _activeProject.value = projectEngine.redo()
+    syncUndoRedoFlags()
+    scheduleAutoSave()
+  }
+
+  fun selectClip(clipId: String?) {
+    _selectedClipId.value = clipId
+  }
+
+  // ------------------------------------------------------------------
+  // All 15 Mobile Editor Tool Actions
+  // ------------------------------------------------------------------
+  fun splitClipAtPlayhead() {
+    val beforeCount = _activeProject.value.videoClips.size
+    applyEngineEdit { splitClipAtPlayhead(_currentPlayheadMs.value) }
+    if (_activeProject.value.videoClips.size > beforeCount) {
+      showSnackbar("Split clip at ${_currentPlayheadMs.value / 1000.0}s")
+    } else {
+      showSnackbar("Move playhead inside a clip (at least 0.4s from edges) to split")
+    }
+  }
+
+  fun trimSelectedClip(trimStartMs: Long, trimEndMs: Long) {
+    val cid = _selectedClipId.value ?: return
+    applyEngineEdit { trimClip(cid, trimStartMs, trimEndMs) }
+  }
+
+  fun deleteSelectedClip() {
+    val cid = _selectedClipId.value ?: return
+    applyEngineEdit { deleteClip(cid) }
+    showSnackbar("Removed clip from timeline")
+  }
+
+  fun reorderSelectedClip(moveLeft: Boolean) {
+    val cid = _selectedClipId.value ?: return
+    applyEngineEdit { reorderClip(cid, moveLeft) }
+  }
+
+  fun duplicateSelectedClip() {
+    val cid = _selectedClipId.value ?: return
+    applyEngineEdit { duplicateClip(cid) }
+    showSnackbar("Duplicated selected clip")
+  }
+
+  fun applyFilter(filter: VideoFilter, applyAll: Boolean = false) {
+    applyEngineEdit { applyFilter(if (applyAll) null else _selectedClipId.value, filter) }
+  }
+
+  fun updateAdjustments(brightness: Float, contrast: Float, saturation: Float) {
+    val cid = _selectedClipId.value ?: return
+    applyEngineEdit { updateClipAdjustments(cid, brightness, contrast, saturation) }
+  }
+
+  fun updateClipSpeed(speed: Float) {
+    val cid = _selectedClipId.value ?: return
+    applyEngineEdit { updateClipSpeed(cid, speed) }
+  }
+
+  fun updateTransition(transition: TransitionType, applyAll: Boolean = false) {
+    applyEngineEdit { updateClipTransition(if (applyAll) null else _selectedClipId.value, transition) }
+  }
+
+  fun updateClipAnimation(animation: ClipAnimationStyle) {
+    val cid = _selectedClipId.value ?: return
+    applyEngineEdit { updateClipAnimation(cid, animation) }
+  }
+
+  fun updateClipTransform(cropAspect: String, scale: Float, rotationDeg: Float) {
+    val cid = _selectedClipId.value ?: return
+    applyEngineEdit { updateClipTransform(cid, cropAspect, scale, rotationDeg) }
+  }
+
+  fun setVideoEffect(effect: VideoEffect) = applyEngineEdit { setVideoEffect(effect) }
+
+  fun setMaskShape(mask: MaskShape) {
+    if (!licenseService.hasPermission(_licenseState.value, FeaturePermission.ADVANCED_EDITING)) {
+      showSnackbar("Masking requires Advanced Editing permission (upgrade or activate license in Me tab).")
+      return
+    }
+    applyEngineEdit { setMaskShape(mask) }
+  }
+
+  fun setOverlayOpacity(opacity: Float) {
+    applyEngineEdit { setOverlayLayer(_activeProject.value.overlayUri, opacity) }
+  }
+
+  fun clearOverlayLayer() = applyEngineEdit { setOverlayLayer("", 0.45f) }
+
+  fun setAspectRatio(ratio: AspectRatio) = applyEngineEdit { updateAspectRatio(ratio) }
+
+  fun setResolutionAndFps(res: ExportResolution, fps: Int) = applyEngineEdit { updateResolutionAndFps(res, fps) }
+
+  fun toggleMuteAll() {
+    applyEngineEdit { toggleMuteAllClips() }
+    audioPlayer.pauseAll()
+  }
+
+  fun updateAudioVolume(trackId: String, vol: Float) = applyEngineEdit { updateAudioTrackVolume(trackId, vol) }
+
+  fun toggleAudioMute(trackId: String) = applyEngineEdit { toggleAudioTrackMute(trackId) }
+
+  fun deleteAudioTrack(trackId: String) = applyEngineEdit { deleteAudioTrack(trackId) }
+
+  fun addTextOverlay(text: String, colorHex: String, anim: TextAnimationStyle, alignmentY: Float = 0.72f) {
+    applyEngineEdit { addTextOverlay(text, _currentPlayheadMs.value, 4000L, colorHex, anim, alignmentY) }
+    showSnackbar("Added text overlay '$text'")
+  }
+
+  fun deleteTextOverlay(id: String) = applyEngineEdit { deleteTextOverlay(id) }
+
+  fun addSubtitle(text: String, startMs: Long, endMs: Long, speaker: String = "Narrator") {
+    applyEngineEdit { addSubtitle(text, startMs, endMs, speaker) }
+  }
+
+  fun updateSubtitle(id: String, text: String, startMs: Long, endMs: Long) {
+    applyEngineEdit { updateSubtitle(id, text, startMs, endMs) }
+  }
+
+  fun deleteSubtitle(id: String) = applyEngineEdit { deleteSubtitle(id) }
+
+  fun addSticker(label: String, emoji: String) {
+    applyEngineEdit { addSticker(label, emoji, _currentPlayheadMs.value, 4000L) }
+    showSnackbar("Added sticker $emoji")
+  }
+
+  fun deleteSticker(id: String) = applyEngineEdit { deleteSticker(id) }
+
+  fun addKeyframeAtPlayhead(scale: Float, offsetX: Float, offsetY: Float, opacity: Float) {
+    if (!licenseService.hasPermission(_licenseState.value, FeaturePermission.ADVANCED_EDITING)) {
+      showSnackbar("Keyframes require Advanced Editing permission.")
+      return
+    }
+    val cid = _selectedClipId.value ?: return
+    applyEngineEdit { addKeyframe(cid, _currentPlayheadMs.value, scale, offsetX, offsetY, opacity) }
+    showSnackbar("Added keyframe at ${_currentPlayheadMs.value / 1000.0}s")
+  }
+
+  fun deleteKeyframe(id: String) = applyEngineEdit { deleteKeyframe(id) }
+
+  // ------------------------------------------------------------------
+  // Real Media, Audio, SRT & Editable Project Package Import / Export
+  // ------------------------------------------------------------------
+  fun importVisualMedia(uri: Uri, asCover: Boolean = false, asOverlay: Boolean = false) {
+    viewModelScope.launch {
+      val res = MediaImportHelper.persistMediaFromUri(appContext, uri, subDir = "media")
+      if (res.isFailure) {
+        showSnackbar("Import failed: ${res.exceptionOrNull()?.localizedMessage}")
+        return@launch
+      }
+      val imported = res.getOrThrow()
+      val assetType = if (imported.isVideo) AssetType.VIDEO else AssetType.IMAGE
+      repository.saveAsset(
+        title = imported.displayName,
+        assetType = assetType,
+        folder = if (imported.isVideo) "Videos" else "Photos",
+        format = imported.format,
+        durationMs = imported.durationMs,
+        sizeBytes = imported.sizeBytes,
+        localUri = imported.file.absolutePath,
+        mimeType = imported.mimeType
+      )
+
+      when {
+        asCover -> {
+          applyEngineEdit { updateCover(coverUri = imported.file.absolutePath) }
+          showSnackbar("Updated project cover from device gallery")
+        }
+        asOverlay -> {
+          applyEngineEdit { setOverlayLayer(imported.file.absolutePath, 0.7f) }
+          showSnackbar("Added PIP overlay layer '${imported.displayName}'")
+        }
+        else -> {
+          val clip = VideoClip(
+            id = "clip_${UUID.randomUUID().toString().take(8)}",
+            name = imported.displayName.substringBeforeLast('.').take(28),
+            thumbnailRes = R.drawable.sample_scenic_mountain,
+            mediaUri = imported.file.absolutePath,
+            mediaType = if (imported.isVideo) MediaType.VIDEO else MediaType.IMAGE,
+            durationMs = imported.durationMs,
+            transition = TransitionType.CROSSFADE
+          )
+          applyEngineEdit { addClip(clip) }
+          _selectedClipId.value = clip.id
+          showSnackbar("Imported ${imported.format} (${imported.durationMs / 1000}s) into timeline")
+        }
+      }
+    }
+  }
+
+  fun importAudioFromUri(uri: Uri, category: String = "BGM", attachToTimeline: Boolean = true) {
+    viewModelScope.launch {
+      val res = MediaImportHelper.persistMediaFromUri(appContext, uri, subDir = "audio")
+      if (res.isFailure) {
+        showSnackbar("Audio import failed: ${res.exceptionOrNull()?.localizedMessage}")
+        return@launch
+      }
+      val imported = res.getOrThrow()
+      repository.saveAsset(
+        title = imported.displayName,
+        assetType = if (category == "VOICEOVER") AssetType.VOICEOVER else AssetType.AUDIO,
+        folder = "Audio",
+        format = imported.format,
+        durationMs = imported.durationMs,
+        sizeBytes = imported.sizeBytes,
+        localUri = imported.file.absolutePath,
+        mimeType = imported.mimeType
+      )
+      if (attachToTimeline) {
+        val track = AudioTrackItem(
+          id = "aud_${UUID.randomUUID().toString().take(8)}",
+          name = imported.displayName.substringBeforeLast('.').take(32),
+          category = category,
+          durationMs = imported.durationMs,
+          startOffsetMs = 0L,
+          volume = if (category == "BGM") 0.4f else 1.0f,
+          audioUri = imported.file.absolutePath,
+          waveformPoints = imported.waveformPoints
+        )
+        applyEngineEdit { addAudioTrack(track) }
+      }
+      showSnackbar("Imported ${imported.displayName} (${imported.durationMs / 1000}s)")
+    }
+  }
+
+  fun attachAssetToTimeline(asset: MediaAssetRecord) {
+    val file = File(asset.localUri)
+    if (!file.exists()) {
+      showSnackbar("Local file not found on this device. Re-import media to attach.")
+      return
+    }
+    when (asset.resolvedType()) {
+      AssetType.VIDEO, AssetType.IMAGE -> {
+        val clip = VideoClip(
+          id = "clip_${UUID.randomUUID().toString().take(8)}",
+          name = asset.title.substringBeforeLast('.').take(28),
+          mediaUri = asset.localUri,
+          mediaType = if (asset.resolvedType() == AssetType.VIDEO) MediaType.VIDEO else MediaType.IMAGE,
+          durationMs = asset.durationMs.coerceAtLeast(3000L),
+          transition = TransitionType.CROSSFADE
+        )
+        applyEngineEdit { addClip(clip) }
+        showSnackbar("Added '${asset.title}' to timeline")
+      }
+      AssetType.AUDIO, AssetType.VOICEOVER -> {
+        val track = AudioTrackItem(
+          id = "aud_${UUID.randomUUID().toString().take(8)}",
+          name = asset.title.take(32),
+          category = if (asset.resolvedType() == AssetType.VOICEOVER) "VOICEOVER" else "BGM",
+          durationMs = asset.durationMs.coerceAtLeast(2000L),
+          audioUri = asset.localUri,
+          waveformPoints = MediaImportHelper.extractWaveformPoints(file)
+        )
+        applyEngineEdit { addAudioTrack(track) }
+        showSnackbar("Attached audio '${asset.title}' to timeline")
+      }
+      else -> showSnackbar("Asset type '${asset.assetType}' cannot be added directly to timeline.")
+    }
+  }
+
+  fun deleteAsset(asset: MediaAssetRecord) {
+    viewModelScope.launch {
+      if (asset.localUri.isNotBlank()) {
+        try { File(asset.localUri).delete() } catch (_: Exception) {}
+      }
+      repository.deleteAsset(asset.id)
+      showSnackbar("Deleted '${asset.title}'")
+    }
+  }
+
+  fun importSrtFromUri(uri: Uri) {
+    viewModelScope.launch {
+      val readRes = MediaImportHelper.readTextFromUri(appContext, uri)
+      if (readRes.isFailure) {
+        showSnackbar("Failed to read .SRT file: ${readRes.exceptionOrNull()?.localizedMessage}")
+        return@launch
+      }
+      val parsed = SrtSubtitleTrack.parseSrt(readRes.getOrThrow())
+      if (parsed.isEmpty()) {
+        showSnackbar("No valid SRT subtitle blocks found in selected file.")
+        return@launch
+      }
+      applyEngineEdit { replaceSubtitles(parsed) }
+      showSnackbar("Imported ${parsed.size} subtitle lines into project!")
+    }
+  }
+
+  fun exportSrtToUri(uri: Uri) {
+    val subs = _activeProject.value.subtitles
+    if (subs.isEmpty()) {
+      showSnackbar("No subtitles to export.")
+      return
+    }
+    viewModelScope.launch {
+      val srt = SrtSubtitleTrack("srt", _activeProject.value.title, "Auto", subs).toSrtString()
+      val res = MediaImportHelper.writeTextToUri(appContext, uri, srt)
+      if (res.isSuccess) showSnackbar("Exported .SRT file (${res.getOrThrow()} bytes)")
+      else showSnackbar("SRT export failed: ${res.exceptionOrNull()?.localizedMessage}")
+    }
+  }
+
+  fun exportProjectPackageToUri(uri: Uri) {
+    viewModelScope.launch {
+      val json = MediaImportHelper.exportProjectToPackageJson(_activeProject.value)
+      val res = MediaImportHelper.writeTextToUri(appContext, uri, json)
+      if (res.isSuccess) {
+        repository.logAuditEvent("PACKAGE_EXPORT", "Exported .motionlab.json for '${_activeProject.value.title}'")
+        showSnackbar("Exported editable .motionlab.json package (${res.getOrThrow()} bytes)")
+      } else {
+        showSnackbar("Package export failed: ${res.exceptionOrNull()?.localizedMessage}")
+      }
+    }
+  }
+
+  fun importProjectPackageFromUri(uri: Uri) {
+    viewModelScope.launch {
+      val readRes = MediaImportHelper.readTextFromUri(appContext, uri)
+      if (readRes.isFailure) {
+        showSnackbar("Could not read project package.")
+        return@launch
+      }
+      val parseRes = MediaImportHelper.importProjectFromPackageJson(readRes.getOrThrow())
+      if (parseRes.isFailure) {
+        showSnackbar("Invalid package: ${parseRes.exceptionOrNull()?.localizedMessage}")
+        return@launch
+      }
+      val imported = parseRes.getOrThrow()
+      loadProjectIntoEditor(imported, navigate = true)
+      saveActiveProjectToCloud(forceCreate = true)
+      showSnackbar("Imported editable project '${imported.title}'")
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Real Audio & SRT Studio (TTS Preview, WAV Synthesis, Gemini STT)
+  // ------------------------------------------------------------------
+  fun previewVoicePreset(text: String, preset: VoicePreset, speed: Float, pitch: Float) {
+    viewModelScope.launch {
+      val res = audioSrtService.previewVoice(text, preset, speed, pitch)
+      showSnackbar(res.getOrElse { "Voice preview failed: ${it.localizedMessage}" })
+    }
+  }
+
+  fun synthesizeVoiceoverAndAttach(text: String, preset: VoicePreset, speed: Float, pitch: Float) {
+    if (!licenseService.hasPermission(_licenseState.value, FeaturePermission.VOICE_CLONING)) {
+      showSnackbar("Voiceover synthesis permission is disabled for your account.")
+      return
+    }
+    viewModelScope.launch {
+      _isAudioStudioBusy.value = true
+      val res = audioSrtService.synthesizeVoiceoverTrack(text, preset, speed, pitch)
+      _isAudioStudioBusy.value = false
+      if (res.isSuccess) {
+        val (track, msg) = res.getOrThrow()
+        applyEngineEdit { addAudioTrack(track) }
+        val file = File(track.audioUri)
+        repository.saveAsset(
+          title = "${track.name}.wav",
+          assetType = AssetType.VOICEOVER,
+          folder = "Voiceovers",
+          format = "WAV",
+          durationMs = track.durationMs,
+          sizeBytes = if (file.exists()) file.length() else 0L,
+          localUri = track.audioUri,
+          mimeType = "audio/wav"
+        )
+        audioPlayer.playSingleFile(track.audioUri, 1.0f)
+        showSnackbar(msg)
+      } else {
+        showSnackbar("TTS synthesis failed: ${res.exceptionOrNull()?.localizedMessage}")
+      }
+    }
+  }
+
+  fun transcribeAudioFileToSrt(filePath: String, mimeType: String, languageHint: String) {
+    if (!licenseService.hasPermission(_licenseState.value, FeaturePermission.SRT_STUDIO)) {
+      showSnackbar("Audio & SRT Studio permission is disabled for your account.")
+      return
+    }
+    viewModelScope.launch {
+      _isAudioStudioBusy.value = true
+      val res = audioSrtService.transcribeAudioFileToSrt(filePath, mimeType, languageHint)
+      _isAudioStudioBusy.value = false
+      if (res.isSuccess) {
+        val (detectedLang, subs) = res.getOrThrow()
+        if (subs.isEmpty()) {
+          showSnackbar("Gemini found no spoken words in the selected audio file.")
+        } else {
+          applyEngineEdit { replaceSubtitles(subs) }
+          showSnackbar("Transcribed ${subs.size} spoken SRT segments ($detectedLang)")
+        }
+      } else {
+        showSnackbar("Transcription failed: ${res.exceptionOrNull()?.localizedMessage}")
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Real Gemini Editor AI Assistant
+  // ------------------------------------------------------------------
+  fun sendAiAssistantInstruction(prompt: String) {
+    if (prompt.isBlank() || _isAiAssistantBusy.value) return
+    viewModelScope.launch {
+      _isAiAssistantBusy.value = true
+      try {
+        val plan = geminiAi.interpretEditorCommand(
+          project = _activeProject.value,
+          selectedClipId = _selectedClipId.value,
+          userPrompt = prompt
+        )
+        val applied = mutableListOf<String>()
+        plan.applyFilter?.let { f ->
+          applyEngineEdit { applyFilter(null, f) }
+          applied.add("Filter -> ${f.displayName}")
+        }
+        plan.applyEffect?.let { ef ->
+          applyEngineEdit { setVideoEffect(ef) }
+          applied.add("Effect -> ${ef.displayName}")
+        }
+        plan.applyTransition?.let { tr ->
+          applyEngineEdit { updateClipTransition(null, tr) }
+          applied.add("Transitions -> ${tr.displayName}")
+        }
+        plan.addTextHeadline?.let { headline ->
+          applyEngineEdit { addTextOverlay(headline, _currentPlayheadMs.value, 4500L, "#42D9A0", TextAnimationStyle.POP_BOUNCE) }
+          applied.add("Added headline '$headline'")
+        }
+        if (plan.addSubtitles.isNotEmpty()) {
+          applyEngineEdit { replaceSubtitles(plan.addSubtitles) }
+          applied.add("Updated ${plan.addSubtitles.size} subtitles")
+        }
+        plan.setSpeed?.let { sp ->
+          _selectedClipId.value?.let { cid ->
+            applyEngineEdit { updateClipSpeed(cid, sp) }
+            applied.add("Clip speed -> ${sp}x")
+          }
+        }
+        plan.setAspectRatio?.let { ar ->
+          applyEngineEdit { updateAspectRatio(ar) }
+          applied.add("Aspect -> ${ar.label}")
+        }
+        plan.duckBgmVolume?.let { vol ->
+          applyEngineEdit {
+            val updatedTracks = currentProject.audioTracks.map {
+              if (it.category == "BGM") it.copy(volume = vol) else it
+            }
+            applyExternalMutation(currentProject.copy(audioTracks = updatedTracks))
+          }
+          applied.add("BGM ducked to ${(vol * 100).toInt()}%")
+        }
+        if (plan.trimEachClipByMs > 0L) {
+          applyEngineEdit {
+            val trimmed = currentProject.videoClips.map { c ->
+              val maxTrim = (c.durationMs - c.trimStartMs - 1000L).coerceAtLeast(0L)
+              c.copy(trimEndMs = (c.trimEndMs + plan.trimEachClipByMs).coerceAtMost(maxTrim))
+            }
+            applyExternalMutation(currentProject.copy(videoClips = trimmed))
+          }
+          applied.add("Tightened clip pacing by ${plan.trimEachClipByMs}ms")
+        }
+
+        val desc = if (applied.isEmpty()) plan.replySummary else applied.joinToString(" • ")
+        val cmdRes = AiAssistantCommandResult(
+          actionSummary = plan.replySummary,
+          appliedChangesDescription = desc,
+          isSuccess = true,
+          canUndo = true
+        )
+        _aiAssistantHistory.value = listOf(prompt to cmdRes) + _aiAssistantHistory.value
+        showSnackbar(desc)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        val msg = e.localizedMessage ?: "Gemini AI request failed."
+        val errRes = AiAssistantCommandResult(
+          actionSummary = "AI Request Failed",
+          appliedChangesDescription = msg,
+          isSuccess = false,
+          canUndo = false
+        )
+        _aiAssistantHistory.value = listOf(prompt to errRes) + _aiAssistantHistory.value
+        showSnackbar(msg)
+      } finally {
+        _isAiAssistantBusy.value = false
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Real Autonomous Production Pipeline
+  // ------------------------------------------------------------------
+  fun startAutonomousProduction(brief: CreativeBrief) {
+    if (!licenseService.hasPermission(_licenseState.value, FeaturePermission.AI_VIDEO_CREATION)) {
+      showSnackbar("Autonomous AI Video Creation permission is disabled for your account.")
+      return
+    }
+    productionCoroutineJob?.cancel()
+    _isProductionPaused.value = false
+    productionCoroutineJob = viewModelScope.launch {
+      productionAgent.runAutonomousProduction(brief) { _isProductionPaused.value }
+        .collect { job ->
+          _productionJob.value = job
+          if (job.status == ProductionStatus.COMPLETED && job.generatedProject != null) {
+            loadProjectIntoEditor(job.generatedProject, navigate = false)
+            saveActiveProjectToCloud(forceCreate = true)
+            repository.logAuditEvent("AI_PRODUCTION", "Generated '${job.generatedProject.title}' via Gemini")
+          }
+        }
+    }
+  }
+
+  fun togglePauseProduction() {
+    _isProductionPaused.value = !_isProductionPaused.value
+  }
+
+  fun cancelAutonomousProduction() {
+    productionCoroutineJob?.cancel()
+    _isProductionPaused.value = false
+    _productionJob.value = _productionJob.value?.copy(
+      status = ProductionStatus.IDLE,
+      currentMessage = "Production cancelled by user"
+    )
+  }
+
+  // ------------------------------------------------------------------
+  // Real AI Code Bridge & Developer Companion
+  // ------------------------------------------------------------------
+  fun updateCodeBridgeInput(code: String, framework: CodeFramework = _codeBridgeState.value.framework) {
+    _codeBridgeState.value = _codeBridgeState.value.copy(rawCode = code, framework = framework)
+  }
+
+  fun loadCodeBridgeSample(framework: CodeFramework) {
+    val sample = when (framework) {
+      CodeFramework.MOVIEPY_PYTHON -> codeBridge.getSampleMoviePyCode()
+      else -> codeBridge.getSampleRemotionCode()
+    }
+    _codeBridgeState.value = CodeCompositionState(framework = framework, rawCode = sample)
+  }
+
+  fun compileCodeBridgeComposition() {
+    if (!licenseService.hasPermission(_licenseState.value, FeaturePermission.AI_CODE_BRIDGE)) {
+      showSnackbar("AI Code Bridge permission is disabled for your account.")
+      return
+    }
+    val cur = _codeBridgeState.value
+    viewModelScope.launch {
+      _codeBridgeState.value = cur.copy(isCompiling = true, isCompiled = false, repairProposal = null)
+      val res = codeBridge.compileCodeToEditableProject(cur.rawCode, cur.framework)
+      if (res.isSuccess) {
+        val (validation, proj) = res.getOrThrow()
+        _codeBridgeState.value = _codeBridgeState.value.copy(
+          isCompiling = false,
+          isCompiled = true,
+          validation = validation,
+          compiledProject = proj
+        )
+        loadProjectIntoEditor(proj, navigate = false)
+        saveActiveProjectToCloud(forceCreate = true)
+        repository.logAuditEvent("CODE_BRIDGE_COMPILE", "Compiled ${cur.framework.displayName} into '${proj.title}'")
+        showSnackbar("Compiled into editable project '${proj.title}'")
+      } else {
+        val validation = codeBridge.validateCodeStatic(cur.rawCode, cur.framework)
+        val err = res.exceptionOrNull()?.localizedMessage ?: "Compilation failed."
+        _codeBridgeState.value = _codeBridgeState.value.copy(
+          isCompiling = false,
+          isCompiled = false,
+          validation = validation.copy(isValid = false, error = err)
+        )
+        showSnackbar(err)
+      }
+    }
+  }
+
+  fun requestDeveloperCompanionRepair(errorLog: String) {
+    val cur = _codeBridgeState.value
+    viewModelScope.launch {
+      _codeBridgeState.value = cur.copy(isCompiling = true)
+      val res = codeBridge.proposeRepair(cur.rawCode, errorLog)
+      _codeBridgeState.value = _codeBridgeState.value.copy(
+        isCompiling = false,
+        repairProposal = res.getOrNull()
+      )
+      if (res.isFailure) {
+        showSnackbar("Repair companion error: ${res.exceptionOrNull()?.localizedMessage}")
+      }
+    }
+  }
+
+  fun approveRepairPatch() {
+    val proposal = _codeBridgeState.value.repairProposal ?: return
+    _codeBridgeState.value = _codeBridgeState.value.copy(
+      rawCode = proposal.suggestedPatch,
+      repairProposal = null
+    )
+    showSnackbar("Applied approved repair patch. Click Compile to verify.")
+  }
+
+  fun dismissRepairPatch() {
+    _codeBridgeState.value = _codeBridgeState.value.copy(repairProposal = null)
+  }
+
+  // ------------------------------------------------------------------
+  // Real Quality Inspector & Real On-Device H.264 MP4 Export
+  // ------------------------------------------------------------------
+  fun runQualityInspection() {
+    _qualityReport.value = qualityInspector.inspectProject(_activeProject.value)
+  }
+
+  fun dismissQualityReport() {
+    _qualityReport.value = null
+  }
+
+  fun autoFixQualityIssue(issue: QualityIssue) {
+    val fixed = qualityInspector.applyAutoFix(_activeProject.value, issue.id)
+    applyEngineEdit { applyExternalMutation(fixed) }
+    runQualityInspection()
+    showSnackbar("Applied auto-fix for: ${issue.title}")
+  }
+
+  fun openExportDialog() {
+    _exportJobState.value = ExportJobState(
+      resolution = _activeProject.value.resolution,
+      fps = _activeProject.value.fps
+    )
+    _showExportDialog.value = true
+  }
+
+  fun dismissExportDialog() {
+    if (_exportJobState.value.status == ExportStatus.RENDERING_VIDEO) {
+      cancelExport()
+    }
+    _showExportDialog.value = false
+  }
+
+  fun cancelExport() {
+    exportCoroutineJob?.cancel()
+    _exportJobState.value = _exportJobState.value.copy(
+      status = ExportStatus.CANCELLED,
+      currentStepText = "Render cancelled"
+    )
+  }
+
+  fun startRealExport(resolution: ExportResolution, fps: Int, burnInSubtitles: Boolean) {
+    val lic = _licenseState.value
+    if (!licenseService.canExport(lic)) {
+      showSnackbar("Monthly export quota reached (${lic.exportCountMonth}/${lic.exportMonthlyLimit}) or account suspended.")
+      return
+    }
+    if (resolution == ExportResolution.RES_4K && !licenseService.hasPermission(lic, FeaturePermission.UHD_4K_EXPORT)) {
+      showSnackbar("4K Ultra Export requires Pro/Studio license permission.")
+      return
+    }
+
+    val proj = _activeProject.value
+    exportCoroutineJob?.cancel()
+    exportCoroutineJob = viewModelScope.launch {
+      exportRenderer.startRealMp4Render(
+        project = proj,
+        resolution = resolution,
+        fps = fps,
+        burnInSubtitles = burnInSubtitles,
+        includeWatermark = lic.tier == LicenseTier.FREE
+      ).collect { state ->
+        _exportJobState.value = state
+        if (state.status == ExportStatus.COMPLETED) {
+          repository.recordExport(
+            projectId = proj.id,
+            projectTitle = proj.title,
+            fileName = state.outputFilePath?.substringAfterLast('/') ?: "export.mp4",
+            resolution = resolution.label,
+            fps = state.fps,
+            burnInSubtitles = burnInSubtitles,
+            fileSizeBytes = state.fileSizeBytes,
+            outputUri = state.outputGalleryUri ?: state.outputFilePath ?: "",
+            status = "COMPLETED"
+          )
+          repository.incrementMonthlyExportCount(lic.exportCountMonth)
+          repository.logAuditEvent("MP4_EXPORT", "Rendered ${proj.title} (${resolution.label}, ${state.fileSizeBytes / 1024} KB)")
+          showSnackbar("Verified MP4 saved to Movies/MotionLabAI!")
+        } else if (state.status == ExportStatus.FAILED) {
+          repository.recordExport(
+            projectId = proj.id,
+            projectTitle = proj.title,
+            fileName = "failed_export.mp4",
+            resolution = resolution.label,
+            fps = fps,
+            burnInSubtitles = burnInSubtitles,
+            fileSizeBytes = 0L,
+            outputUri = "",
+            status = "FAILED"
+          )
+        }
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Real Firestore License & Admin Controls
+  // ------------------------------------------------------------------
+  fun redeemLicenseKey(code: String) {
+    viewModelScope.launch {
+      val res = repository.redeemLicenseKey(code)
+      if (res.isSuccess) {
+        showSnackbar("License activated! Tier upgraded to ${res.getOrThrow().displayName}")
+      } else {
+        showSnackbar(res.exceptionOrNull()?.localizedMessage ?: "License activation failed.")
+      }
+    }
+  }
+
+  fun adminCreateLicense(
+    code: String,
+    tier: LicenseTier,
+    maxDevices: Int,
+    exportMonthlyLimit: Int,
+    expiryDate: String
+  ) {
+    viewModelScope.launch {
+      val perms = when (tier) {
+        LicenseTier.FREE -> setOf(FeaturePermission.AI_VIDEO_CREATION, FeaturePermission.SRT_STUDIO)
+        LicenseTier.PRO_CREATOR -> FeaturePermission.entries.toSet()
+        LicenseTier.STUDIO_ENTERPRISE -> FeaturePermission.entries.toSet()
+      }
+      val res = repository.createManagedLicense(code, tier, maxDevices, exportMonthlyLimit, expiryDate, perms)
+      if (res.isSuccess) showSnackbar("Issued license key '${res.getOrThrow()}' in Firestore")
+      else showSnackbar("Failed to create license: ${res.exceptionOrNull()?.localizedMessage}")
+    }
+  }
+
+  fun adminToggleLicense(code: String, active: Boolean) {
+    viewModelScope.launch {
+      val res = repository.toggleLicenseActive(code, active)
+      if (res.isSuccess) showSnackbar("License $code ${if (active) "activated" else "revoked"}")
+      else showSnackbar("Failed: ${res.exceptionOrNull()?.localizedMessage}")
+    }
+  }
+
+  fun adminToggleOwnPermission(permission: FeaturePermission) {
+    val cur = _licenseState.value
+    if (!cur.isAdmin) {
+      showSnackbar("Only administrators can modify feature permissions directly.")
+      return
+    }
+    val nextPerms = cur.activePermissions.toMutableSet()
+    if (permission in nextPerms) nextPerms.remove(permission) else nextPerms.add(permission)
+    viewModelScope.launch {
+      val res = repository.adminUpdateUserEntitlements(
+        targetUserId = cur.userId,
+        tier = cur.tier,
+        permissions = nextPerms,
+        exportMonthlyLimit = cur.exportMonthlyLimit,
+        suspended = cur.isSuspended
+      )
+      if (res.isFailure) showSnackbar("Update failed: ${res.exceptionOrNull()?.localizedMessage}")
+    }
+  }
+
+  fun prepareForSignOut() {
+    _isPlaying.value = false
+    playbackJob?.cancel()
+    autoSaveJob?.cancel()
+    versionsListenerJob?.cancel()
+    adminListenersJob?.cancel()
+    productionCoroutineJob?.cancel()
+    exportCoroutineJob?.cancel()
+    audioPlayer.stopAll()
+    ttsEngine.stopPreview()
+  }
+
+  override fun onCleared() {
+    super.onCleared()
+    prepareForSignOut()
+    ttsEngine.release()
+  }
+}
