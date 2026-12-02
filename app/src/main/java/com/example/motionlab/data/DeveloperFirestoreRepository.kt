@@ -33,17 +33,25 @@ import org.json.JSONObject
  *   references are persisted, while actual secrets remain hardware-encrypted on-device
  *   in SecureKeyVault.
  */
-class DeveloperFirestoreRepository(private val db: FirebaseFirestore) {
+class DeveloperFirestoreRepository private constructor(
+  private val dbProvider: () -> FirebaseFirestore
+) {
 
-  constructor(context: Context) : this(
-    FirebaseFirestore.getInstance(
-      context.applicationContext.getString(R.string.firestore_database_id)
-    )
-  )
+  constructor(db: FirebaseFirestore) : this({ db })
 
-  private val auth = Firebase.auth
+  constructor(context: Context) : this({
+    val appCtx = context.applicationContext
+    val dbIdRes = appCtx.resources.getIdentifier("firestore_database_id", "string", appCtx.packageName)
+    val dbId = if (dbIdRes != 0) appCtx.getString(dbIdRes).ifBlank { "(default)" } else "(default)"
+    FirebaseFirestore.getInstance(dbId)
+  })
 
-  fun isAuthenticated(): Boolean = auth.currentUser != null
+  private val db: FirebaseFirestore by lazy { dbProvider() }
+
+  private val auth
+    get() = runCatching { Firebase.auth }.getOrNull()
+
+  fun isAuthenticated(): Boolean = auth?.currentUser != null
 
   data class DevWorkspaceSnapshot(
     val aiProviders: List<ExternalAiProvider> = emptyList(),
@@ -61,7 +69,7 @@ class DeveloperFirestoreRepository(private val db: FirebaseFirestore) {
   }
 
   fun observeWorkspace(): Flow<DevWorkspaceSnapshot> = flow {
-    val uid = auth.currentUser?.uid
+    val uid = auth?.currentUser?.uid
       ?: throw IllegalStateException("User must be signed in to sync Developer Mode workspace.")
     val path = "users/$uid/devItems"
     emitAll(
@@ -75,7 +83,7 @@ class DeveloperFirestoreRepository(private val db: FirebaseFirestore) {
             .firstOrNull()
           if (fsErr == null && error is CancellationException) throw error
           val toLog = fsErr ?: (error as? Exception)
-          if (toLog != null && auth.currentUser?.uid == uid) {
+          if (toLog != null && auth?.currentUser?.uid == uid) {
             handleFirestoreError(toLog, OperationType.LIST, path)
           }
           throw error
@@ -84,7 +92,7 @@ class DeveloperFirestoreRepository(private val db: FirebaseFirestore) {
   }
 
   suspend fun saveDevItem(itemId: String, itemType: String, title: String, payloadJson: String): Result<Unit> {
-    val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
+    val uid = auth?.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
     val safeId = sanitizeId(itemId)
     val path = "users/$uid/devItems/$safeId"
     return try {
@@ -113,7 +121,7 @@ class DeveloperFirestoreRepository(private val db: FirebaseFirestore) {
   }
 
   suspend fun deleteDevItem(itemId: String): Result<Unit> {
-    val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
+    val uid = auth?.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
     val safeId = sanitizeId(itemId)
     val path = "users/$uid/devItems/$safeId"
     return try {

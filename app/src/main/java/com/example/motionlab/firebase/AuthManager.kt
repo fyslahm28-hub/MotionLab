@@ -9,7 +9,6 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
-import com.example.R
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -31,6 +30,15 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
   else -> null
 }
 
+private fun resolveDefaultWebClientId(context: Context): String? {
+  return try {
+    val resId = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
+    if (resId == 0) null else context.getString(resId).takeIf { it.isNotBlank() }
+  } catch (_: Exception) {
+    null
+  }
+}
+
 /**
  * Silent auto-sign-in for returning Google users (1 option per request).
  */
@@ -41,13 +49,16 @@ fun attemptAutoSignIn(
   onUnauthenticated: () -> Unit,
   scope: CoroutineScope
 ) {
-  if (Firebase.auth.currentUser != null) {
+  val firebaseAuth = runCatching { Firebase.auth }.getOrNull()
+  if (firebaseAuth == null) {
+    onUnauthenticated()
+    return
+  }
+  if (firebaseAuth.currentUser != null) {
     onAuthSuccess()
     return
   }
-  val clientId = try {
-    context.getString(R.string.default_web_client_id)
-  } catch (_: Exception) {
+  val clientId = resolveDefaultWebClientId(context) ?: run {
     onUnauthenticated()
     return
   }
@@ -91,10 +102,14 @@ fun onGoogleSignInClicked(
   scope: CoroutineScope,
   onAuthCancelled: () -> Unit = {}
 ) {
-  val clientId = try {
-    context.getString(R.string.default_web_client_id)
-  } catch (_: Exception) {
-    onAuthError("Google Sign-In configuration missing: default_web_client_id not found")
+  val firebaseAuth = runCatching { Firebase.auth }.getOrNull()
+  if (firebaseAuth == null) {
+    onAuthError("Firebase is not configured in this build. Add google-services.json to enable Google Sign-In.")
+    return
+  }
+  val clientId = resolveDefaultWebClientId(context)
+  if (clientId == null) {
+    onAuthError("Google Sign-In configuration missing: default_web_client_id not found. Add google-services.json.")
     return
   }
   val activity = context.findActivity()
@@ -145,7 +160,7 @@ fun signOutFromMotionLab(
       } catch (e: Exception) {
         Log.w(AUTH_TAG, "Failed to clear credential state: ${e.message}")
       } finally {
-        Firebase.auth.signOut()
+        runCatching { Firebase.auth.signOut() }
         onSignOutComplete()
       }
     }

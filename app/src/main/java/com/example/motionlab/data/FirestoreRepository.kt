@@ -23,36 +23,44 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
 
-class FirestoreRepository(private val db: FirebaseFirestore) {
+class FirestoreRepository private constructor(
+  private val dbProvider: () -> FirebaseFirestore
+) {
 
-  constructor(context: Context) : this(
-    FirebaseFirestore.getInstance(
-      context.applicationContext.getString(R.string.firestore_database_id)
-    )
-  )
+  constructor(db: FirebaseFirestore) : this({ db })
 
-  private val auth = Firebase.auth
+  constructor(context: Context) : this({
+    val appCtx = context.applicationContext
+    val dbIdRes = appCtx.resources.getIdentifier("firestore_database_id", "string", appCtx.packageName)
+    val dbId = if (dbIdRes != 0) appCtx.getString(dbIdRes).ifBlank { "(default)" } else "(default)"
+    FirebaseFirestore.getInstance(dbId)
+  })
+
+  private val db: FirebaseFirestore by lazy { dbProvider() }
+
+  private val auth
+    get() = runCatching { Firebase.auth }.getOrNull()
 
   companion object {
     const val BOOTSTRAP_ADMIN_EMAIL = "fyslahm28@gmail.com"
   }
 
-  fun isAuthenticated(): Boolean = auth.currentUser != null
+  fun isAuthenticated(): Boolean = auth?.currentUser != null
 
   private fun requireUserId(): String {
-    return auth.currentUser?.uid
+    return auth?.currentUser?.uid
       ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
   }
 
-  private fun currentUserEmail(): String = auth.currentUser?.email ?: ""
+  private fun currentUserEmail(): String = auth?.currentUser?.email ?: ""
 
   private fun currentUserDisplayName(): String =
-    auth.currentUser?.displayName?.takeIf { it.isNotBlank() }
+    auth?.currentUser?.displayName?.takeIf { it.isNotBlank() }
       ?: currentUserEmail().substringBefore("@").takeIf { it.isNotBlank() }
       ?: "Creator"
 
   private fun isCurrentUserBootstrapAdmin(): Boolean {
-    val user = auth.currentUser ?: return false
+    val user = auth?.currentUser ?: return false
     return user.email.equals(BOOTSTRAP_ADMIN_EMAIL, ignoreCase = true) && user.isEmailVerified
   }
 
@@ -60,7 +68,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   // 1. User Profile & License Management
   // ------------------------------------------------------------------
   suspend fun ensureUserProfile(): Result<LicenseState> {
-    val uid = auth.currentUser?.uid
+    val uid = auth?.currentUser?.uid
       ?: return Result.failure(IllegalStateException("Not authenticated"))
     val docPath = "users/$uid"
     return try {
@@ -83,7 +91,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
           put("userId", uid)
           put("email", currentUserEmail().ifBlank { "$uid@motionlab.ai" }.take(254))
           put("displayName", currentUserDisplayName().take(120))
-          auth.currentUser?.photoUrl?.toString()?.take(1000)?.takeIf { it.isNotBlank() }?.let {
+          auth?.currentUser?.photoUrl?.toString()?.take(1000)?.takeIf { it.isNotBlank() }?.let {
             put("photoUrl", it)
           }
           put("role", if (bootstrapAdmin) "admin" else "user")
@@ -127,7 +135,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
             .firstOrNull()
           if (firestoreError == null && error is CancellationException) throw error
           val exceptionToLog = firestoreError ?: (error as? Exception)
-          if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+          if (exceptionToLog != null && auth?.currentUser?.uid == uid) {
             handleFirestoreError(exceptionToLog, OperationType.GET, path)
           }
           throw error
@@ -136,7 +144,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   }
 
   suspend fun incrementMonthlyExportCount(currentCount: Int): Result<Unit> {
-    val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
+    val uid = auth?.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
     val docPath = "users/$uid"
     return try {
       db.collection("users").document(uid)
@@ -156,7 +164,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   }
 
   suspend fun redeemLicenseKey(rawCode: String): Result<LicenseTier> {
-    val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
+    val uid = auth?.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
     val code = rawCode.trim().uppercase()
     if (code.length < 4 || code.length > 64 || !code.matches(Regex("^[A-Za-z0-9._-]+$"))) {
       return Result.failure(IllegalArgumentException("License key format is invalid (use 4-64 letters, numbers, or dashes)."))
@@ -266,7 +274,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
             .firstOrNull()
           if (firestoreError == null && error is CancellationException) throw error
           val exceptionToLog = firestoreError ?: (error as? Exception)
-          if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+          if (exceptionToLog != null && auth?.currentUser?.uid == uid) {
             handleFirestoreError(exceptionToLog, OperationType.LIST, path)
           }
           throw error
@@ -348,7 +356,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
             .firstOrNull()
           if (firestoreError == null && error is CancellationException) throw error
           val exceptionToLog = firestoreError ?: (error as? Exception)
-          if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+          if (exceptionToLog != null && auth?.currentUser?.uid == uid) {
             handleFirestoreError(exceptionToLog, OperationType.LIST, path)
           }
           throw error
@@ -357,7 +365,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   }
 
   suspend fun saveProject(project: MotionLabProject, forceCreate: Boolean = false): Result<String> {
-    val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
+    val uid = auth?.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
     val safeId = sanitizeDocId(project.id)
     val docPath = "users/$uid/projects/$safeId"
     return try {
@@ -379,7 +387,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   }
 
   suspend fun deleteProject(projectId: String): Result<Unit> {
-    val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
+    val uid = auth?.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
     val docPath = "users/$uid/projects/$projectId"
     return try {
       db.collection("users").document(uid).collection("projects").document(projectId).delete().await()
@@ -409,7 +417,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
             .firstOrNull()
           if (firestoreError == null && error is CancellationException) throw error
           val exceptionToLog = firestoreError ?: (error as? Exception)
-          if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+          if (exceptionToLog != null && auth?.currentUser?.uid == uid) {
             handleFirestoreError(exceptionToLog, OperationType.LIST, path)
           }
           throw error
@@ -422,7 +430,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     versionNumber: Int,
     description: String
   ): Result<Unit> {
-    val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
+    val uid = auth?.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
     val safeProjId = sanitizeDocId(project.id)
     val verId = "ver_${versionNumber}_${System.currentTimeMillis()}"
     val docPath = "users/$uid/projects/$safeProjId/versions/$verId"
@@ -474,7 +482,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
             .firstOrNull()
           if (firestoreError == null && error is CancellationException) throw error
           val exceptionToLog = firestoreError ?: (error as? Exception)
-          if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+          if (exceptionToLog != null && auth?.currentUser?.uid == uid) {
             handleFirestoreError(exceptionToLog, OperationType.LIST, path)
           }
           throw error
@@ -492,7 +500,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     localUri: String,
     mimeType: String
   ): Result<String> {
-    val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
+    val uid = auth?.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
     val assetId = "asset_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
     val docPath = "users/$uid/assets/$assetId"
     return try {
@@ -519,7 +527,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
   }
 
   suspend fun deleteAsset(assetId: String): Result<Unit> {
-    val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
+    val uid = auth?.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
     val docPath = "users/$uid/assets/$assetId"
     return try {
       db.collection("users").document(uid).collection("assets").document(assetId).delete().await()
@@ -551,7 +559,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
             .firstOrNull()
           if (firestoreError == null && error is CancellationException) throw error
           val exceptionToLog = firestoreError ?: (error as? Exception)
-          if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+          if (exceptionToLog != null && auth?.currentUser?.uid == uid) {
             handleFirestoreError(exceptionToLog, OperationType.LIST, path)
           }
           throw error
@@ -570,7 +578,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     outputUri: String,
     status: String
   ): Result<String> {
-    val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
+    val uid = auth?.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
     val expId = "exp_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
     val docPath = "users/$uid/exports/$expId"
     return try {
@@ -637,7 +645,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
             .firstOrNull()
           if (firestoreError == null && error is CancellationException) throw error
           val exceptionToLog = firestoreError ?: (error as? Exception)
-          if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+          if (exceptionToLog != null && auth?.currentUser?.uid == uid) {
             handleFirestoreError(exceptionToLog, OperationType.LIST, path)
           }
           throw error
@@ -650,7 +658,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     description: String,
     severity: String = "NORMAL"
   ): Result<Unit> {
-    val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
+    val uid = auth?.currentUser?.uid ?: return Result.failure(IllegalStateException("Not authenticated"))
     val logId = "log_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
     val docPath = "auditLogs/$logId"
     return try {
