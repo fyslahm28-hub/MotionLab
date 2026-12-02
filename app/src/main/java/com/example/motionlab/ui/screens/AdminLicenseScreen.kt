@@ -101,6 +101,7 @@ fun AdminLicenseScreen(
   val licenseState by viewModel.licenseState.collectAsState()
   val managedLicenses by viewModel.managedLicenses.collectAsState()
   val auditLogs by viewModel.auditLogs.collectAsState()
+  val appUpdateState by viewModel.appUpdateState.collectAsState()
   val providers = remember { viewModel.licenseService.getHonestProviderStatuses() }
 
   // Strictly true ONLY when logged in with an Admin Google account
@@ -122,6 +123,18 @@ fun AdminLicenseScreen(
   var customExpiryDateInput by remember {
     mutableStateOf(computeExpiryDateString(30, DurationUnit.DAYS))
   }
+
+  // Admin In-App Update Publisher state
+  var adminReleaseVersionCode by remember(appUpdateState.installedVersionCode) {
+    mutableStateOf((appUpdateState.installedVersionCode + 1).toString())
+  }
+  var adminReleaseVersionName by remember { mutableStateOf("2.0.0") }
+  var adminReleaseChannel by remember { mutableStateOf("STABLE") }
+  var adminReleaseUrl by remember { mutableStateOf("https://github.com/foysalahamad102/motionlab-ai/releases/latest") }
+  var adminReleaseNotes by remember {
+    mutableStateOf("• FreeModel HTTP 503 Auto-Retry & Multi-Model Failover\n• In-App Auto Update System\n• Claude-style Code/JSON to 1080p MP4 Video Engine")
+  }
+  var adminReleaseMandatory by remember { mutableStateOf(false) }
 
   val calculatedExpiryDate = remember(durationAmountText, durationUnit, useCustomDateString, customExpiryDateInput) {
     if (useCustomDateString && customExpiryDateInput.matches(Regex("^\\d{4}-\\d{2}-\\d{2}$"))) {
@@ -863,6 +876,276 @@ fun AdminLicenseScreen(
                       }
                     }
                   }
+                }
+              }
+            }
+          }
+        }
+
+        // 3b. ADMIN-ONLY: Live In-App Auto Update Publisher (Firestore /appReleases/latest)
+        item {
+          Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = MotionLabElevated,
+            modifier = Modifier
+              .fillMaxWidth()
+              .border(1.5.dp, MotionLabAccent.copy(alpha = 0.7f), RoundedCornerShape(18.dp))
+              .testTag("admin_in_app_update_publisher_card")
+          ) {
+            Column(
+              modifier = Modifier.padding(16.dp),
+              verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = "Admin In-App Auto Update Publisher",
+                    color = MotionLabAccent,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 15.sp
+                  )
+                  Text(
+                    text = "Push a live update to all users in real time via Firestore (/appReleases/latest)",
+                    color = MotionLabTextSecondary,
+                    fontSize = 11.sp
+                  )
+                }
+                Icon(
+                  imageVector = Icons.Filled.SystemUpdate,
+                  contentDescription = "Publish Update",
+                  tint = MotionLabAccent,
+                  modifier = Modifier.size(22.dp)
+                )
+              }
+
+              HorizontalDivider(color = MotionLabBorder)
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                OutlinedTextField(
+                  value = adminReleaseVersionCode,
+                  onValueChange = { adminReleaseVersionCode = it.filter { ch -> ch.isDigit() }.take(6) },
+                  label = { Text("Version Code (Int)") },
+                  singleLine = true,
+                  modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                  value = adminReleaseVersionName,
+                  onValueChange = { adminReleaseVersionName = it.take(24) },
+                  label = { Text("Version Name") },
+                  singleLine = true,
+                  modifier = Modifier.weight(1f)
+                )
+              }
+
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+              ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                  listOf("STABLE", "BETA").forEach { ch ->
+                    FilterChip(
+                      selected = adminReleaseChannel == ch,
+                      onClick = { adminReleaseChannel = ch },
+                      label = { Text(ch, fontSize = 11.sp) }
+                    )
+                  }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                  Text("Mandatory Update", color = MotionLabTextSecondary, fontSize = 11.sp)
+                  Switch(
+                    checked = adminReleaseMandatory,
+                    onCheckedChange = { adminReleaseMandatory = it }
+                  )
+                }
+              }
+
+              OutlinedTextField(
+                value = adminReleaseUrl,
+                onValueChange = { adminReleaseUrl = it },
+                label = { Text("HTTPS APK / Release Download URL") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+              )
+
+              OutlinedTextField(
+                value = adminReleaseNotes,
+                onValueChange = { adminReleaseNotes = it },
+                label = { Text("Release Notes (Changelog)") },
+                minLines = 2,
+                maxLines = 4,
+                modifier = Modifier.fillMaxWidth()
+              )
+
+              Button(
+                onClick = {
+                  val vCode = adminReleaseVersionCode.toIntOrNull() ?: (appUpdateState.installedVersionCode + 1)
+                  viewModel.adminPublishAppUpdate(
+                    versionCode = vCode,
+                    versionName = adminReleaseVersionName,
+                    channel = adminReleaseChannel,
+                    downloadUrl = adminReleaseUrl,
+                    releaseNotes = adminReleaseNotes,
+                    mandatory = adminReleaseMandatory
+                  )
+                },
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .testTag("admin_publish_update_button"),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = MotionLabPrimary, contentColor = Color.White)
+              ) {
+                Icon(Icons.Filled.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                  text = "Publish Live Auto-Update (v$adminReleaseVersionName • Build $adminReleaseVersionCode)",
+                  fontWeight = FontWeight.Bold,
+                  fontSize = 12.sp
+                )
+              }
+            }
+          }
+        }
+      }
+
+      // 3c. In-App Auto Update System Card (For All Users)
+      item {
+        Surface(
+          shape = RoundedCornerShape(16.dp),
+          color = MotionLabSurface,
+          modifier = Modifier
+            .fillMaxWidth()
+            .border(
+              1.dp,
+              if (appUpdateState.isUpdateAvailable) MotionLabAccent else MotionLabBorder,
+              RoundedCornerShape(16.dp)
+            )
+            .testTag("in_app_auto_update_settings_card")
+        ) {
+          Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+              ) {
+                Icon(
+                  imageVector = Icons.Filled.SystemUpdate,
+                  contentDescription = "In-App Auto Update",
+                  tint = MotionLabAccent,
+                  modifier = Modifier.size(22.dp)
+                )
+                Column {
+                  Text(
+                    text = "In-App Auto Update System",
+                    color = MotionLabTextMain,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp
+                  )
+                  Text(
+                    text = "Installed: v${appUpdateState.installedVersionName} (Build ${appUpdateState.installedVersionCode}) • Channel: ${appUpdateState.selectedChannel}",
+                    color = MotionLabTextSecondary,
+                    fontSize = 11.sp
+                  )
+                }
+              }
+
+              Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = if (appUpdateState.isUpdateAvailable) MotionLabAccent.copy(alpha = 0.2f)
+                else MotionLabPrimary.copy(alpha = 0.2f)
+              ) {
+                Text(
+                  text = if (appUpdateState.isUpdateAvailable) "UPDATE READY" else "UP TO DATE",
+                  color = MotionLabAccent,
+                  fontWeight = FontWeight.Bold,
+                  fontSize = 10.sp,
+                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+              }
+            }
+
+            Text(
+              text = appUpdateState.statusMessage,
+              color = if (appUpdateState.isUpdateAvailable) MotionLabAccent else MotionLabTextMuted,
+              fontSize = 11.sp
+            )
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text("Auto-Check for Updates on Launch", color = MotionLabTextMain, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text("Automatically checks Firestore release channel in real time", color = MotionLabTextMuted, fontSize = 10.sp)
+              }
+              Switch(
+                checked = appUpdateState.autoCheckEnabled,
+                onCheckedChange = { viewModel.setAutoUpdateCheckEnabled(it) }
+              )
+            }
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text("Auto-Download Update Packages", color = MotionLabTextMain, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text("Pre-downloads new releases in the background when available", color = MotionLabTextMuted, fontSize = 10.sp)
+              }
+              Switch(
+                checked = appUpdateState.autoDownloadEnabled,
+                onCheckedChange = { viewModel.setAutoUpdateDownloadEnabled(it) }
+              )
+            }
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              OutlinedButton(
+                onClick = { viewModel.checkForAppUpdatesNow() },
+                modifier = Modifier
+                  .weight(1f)
+                  .testTag("check_for_updates_now_button"),
+                shape = RoundedCornerShape(10.dp)
+              ) {
+                Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Check for Updates", fontSize = 11.sp, color = MotionLabAccent)
+              }
+
+              if (appUpdateState.isUpdateAvailable) {
+                Button(
+                  onClick = { viewModel.openInAppUpdateDialog() },
+                  modifier = Modifier
+                    .weight(1f)
+                    .testTag("open_update_dialog_button"),
+                  shape = RoundedCornerShape(10.dp),
+                  colors = ButtonDefaults.buttonColors(containerColor = MotionLabPrimary, contentColor = Color.White)
+                ) {
+                  Icon(Icons.Filled.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                  Spacer(modifier = Modifier.width(6.dp))
+                  Text(
+                    text = "Update to v${appUpdateState.latestRelease?.versionName ?: ""}",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                  )
                 }
               }
             }

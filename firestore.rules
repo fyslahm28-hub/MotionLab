@@ -469,5 +469,36 @@ service cloud.firestore {
         && incoming().actorUid == request.auth.uid;
       allow update, delete: if false;
     }
+
+    // ---------------------------------------------------------
+    // 5. In-App Auto Update Release Manifests (/appReleases/{releaseId})
+    // ---------------------------------------------------------
+    function isValidAppRelease(data) {
+      return data.keys().hasOnly([
+          'versionCode', 'versionName', 'channel', 'downloadUrl',
+          'releaseNotes', 'mandatory', 'autoDownloadWifi', 'publishedBy', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'versionCode', 'versionName', 'channel', 'downloadUrl',
+          'releaseNotes', 'mandatory', 'publishedBy', 'updatedAt'
+        ])
+        && data.versionCode is int && data.versionCode >= 1 && data.versionCode <= 1000000
+        && data.versionName is string && data.versionName.size() >= 1 && data.versionName.size() <= 40
+        && data.channel is string && data.channel in ['STABLE', 'BETA']
+        && data.downloadUrl is string && data.downloadUrl.size() <= 1000
+        && data.releaseNotes is string && data.releaseNotes.size() <= 4000
+        && data.mandatory is bool
+        && (!('autoDownloadWifi' in data) || data.autoDownloadWifi is bool)
+        && data.publishedBy is string && data.publishedBy.size() <= 254
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    match /appReleases/{releaseId} {
+      allow get, list: if true;
+      allow create, update: if isAdmin()
+        && isValidId(releaseId)
+        && isValidAppRelease(incoming());
+      allow delete: if isAdmin();
+    }
   }
 }

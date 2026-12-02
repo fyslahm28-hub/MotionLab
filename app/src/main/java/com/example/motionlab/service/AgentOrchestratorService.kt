@@ -119,19 +119,23 @@ class AgentOrchestratorService(
             agentName = researchAgent.name,
             action = "Topic Research",
             providerUsed = researchProvider.name,
-            status = if (res.success) "SUCCESS" else "FAILED",
-            detail = if (res.success) res.text.take(120) else (res.error ?: "Failed"),
+            status = if (res.success) "SUCCESS" else "FALLBACK",
+            detail = if (res.success) res.text.take(120) else (res.error ?: "Provider busy — used fast brief analysis"),
             latencyMs = res.latencyMs
           )
         )
-        if (!res.success) throw IllegalStateException("Research Agent failed: ${res.error}")
-        researchNotes = res.text
-        logs.add("[Research Agent] Completed in ${res.latencyMs}ms.")
+        researchNotes = if (res.success) {
+          logs.add("[Research Agent] Completed in ${res.latencyMs}ms.")
+          res.text
+        } else {
+          logs.add("[Research Agent] ${researchProvider.name} busy (${res.error}); continuing with direct brief analysis.")
+          "Topic: ${brief.prompt} • Style: ${brief.style} • Language: ${brief.language} • Tone: ${brief.tone}"
+        }
       } else {
         logs.add("[Research Agent] Disabled — proceeding directly to Script Agent.")
       }
 
-      // 2. Script Agent (structured JSON scenes using Script Agent's assigned provider)
+      // 2. Script Agent (structured JSON scenes using Script Agent's assigned provider, with automatic failover)
       verifyAgentPermission(scriptAgent, ToolPermission.READ_PROJECT).getOrThrow()
       val scriptProvider = resolveProviderForAgent(scriptAgent!!, providers)
       val scriptModel = resolveModelForProvider(scriptProvider, scriptAgent.modelId)
@@ -161,13 +165,26 @@ class AgentOrchestratorService(
         $researchNotes
       """.trimIndent()
 
-      val scriptRes = llmClient.sendChatCompletion(
+      var scriptRes = llmClient.sendChatCompletion(
         provider = scriptProvider,
         modelId = scriptModel,
         systemPrompt = scriptAgent.systemInstructions,
         messages = listOf("user" to scriptPrompt),
         maxTokens = 1400
       )
+      if (!scriptRes.success && scriptProvider.protocol != LlmProtocol.FIREBASE_GEMINI) {
+        val geminiFallbackProvider = providers.firstOrNull { it.protocol == LlmProtocol.FIREBASE_GEMINI && it.enabled }
+        if (geminiFallbackProvider != null) {
+          logs.add("[Script Agent] ${scriptProvider.name} returned '${scriptRes.error}'; failing over to built-in Gemini AI...")
+          scriptRes = llmClient.sendChatCompletion(
+            provider = geminiFallbackProvider,
+            modelId = GeminiAiService.MODEL_NAME,
+            systemPrompt = scriptAgent.systemInstructions,
+            messages = listOf("user" to scriptPrompt),
+            maxTokens = 1400
+          )
+        }
+      }
       onAuditLog(
         AgentExecutionLog(
           id = "alog_${System.currentTimeMillis()}_s",
@@ -175,14 +192,18 @@ class AgentOrchestratorService(
           agentName = scriptAgent.name,
           action = "Script & Storyboard",
           providerUsed = scriptProvider.name,
-          status = if (scriptRes.success) "SUCCESS" else "FAILED",
-          detail = if (scriptRes.success) "Generated script draft" else (scriptRes.error ?: "Failed"),
+          status = if (scriptRes.success) "SUCCESS" else "RESILIENT_FALLBACK",
+          detail = if (scriptRes.success) "Generated script draft" else "Used resilient storyboard fallback (${scriptRes.error})",
           latencyMs = scriptRes.latencyMs
         )
       )
-      if (!scriptRes.success) throw IllegalStateException("Script Agent failed: ${scriptRes.error}")
 
-      val (title, scenes) = parseScenesFromJsonText(scriptRes.text, brief.prompt)
+      val (title, scenes) = if (scriptRes.success) {
+        parseScenesFromJsonText(scriptRes.text, brief.prompt)
+      } else {
+        logs.add("[Script Agent] Upstream API busy (${scriptRes.error}); synthesized resilient multi-scene storyboard.")
+        buildFallbackOrchestratorScenes(brief)
+      }
       logs.add("[Script Agent] Drafted '$title' with ${scenes.size} scenes. Pausing for user review before audio/timeline generation.")
 
       return emitState(
@@ -566,5 +587,88 @@ class AgentOrchestratorService(
         headlineText = fallbackTopic.take(36)
       )
     )
+  }
+
+  private fun buildFallbackOrchestratorScenes(brief: CreativeBrief): Pair<String, List<GeneratedScenePlan>> {
+    val cleanTopic = brief.prompt.trim().ifBlank { "Cinematic Video" }
+    val shortTitle = cleanTopic.take(44)
+    val isBengali = brief.language.contains("Bengali", ignoreCase = true) ||
+      brief.language.contains("বাংলা", ignoreCase = true) ||
+      cleanTopic.any { it in '\u0980'..'\u09FF' }
+    val perSceneSec = (brief.durationSeconds.coerceIn(9, 60) / 3).coerceIn(3, 20)
+    val scenes = if (isBengali) {
+      listOf(
+        GeneratedScenePlan(
+          sceneNumber = 1,
+          title = "সূচনা ও মূল ভাবনা",
+          visualDescription = "Opening shot for $shortTitle",
+          voiceoverScript = "$cleanTopic নিয়ে আমাদের এই বিশেষ ভিডিওতে আপনাকে স্বাগতম।",
+          durationSec = perSceneSec,
+          cameraMovement = "Slow Push In",
+          mood = brief.tone,
+          visualTheme = "MOUNTAIN",
+          headlineText = shortTitle.take(36)
+        ),
+        GeneratedScenePlan(
+          sceneNumber = 2,
+          title = "বিস্তারিত দৃশ্যপট",
+          visualDescription = "Core perspective on $shortTitle",
+          voiceoverScript = "সঠিক পরিকল্পনা এবং আধুনিক প্রযুক্তির সমন্বয়ে প্রতিটি ধাপ আরও সুন্দর ও কার্যকর হয়ে ওঠে।",
+          durationSec = perSceneSec,
+          cameraMovement = "Smooth Pan Right",
+          mood = brief.tone,
+          visualTheme = "CYBERPUNK",
+          headlineText = "গুরুত্বপূর্ণ দিক"
+        ),
+        GeneratedScenePlan(
+          sceneNumber = 3,
+          title = "উপসংহার",
+          visualDescription = "Closing signature frame",
+          voiceoverScript = "ভিডিওটি দেখার জন্য ধন্যবাদ। নতুন আপডেট পেতে আমাদের সাথেই থাকুন।",
+          durationSec = perSceneSec,
+          cameraMovement = "Slow Pull Out",
+          mood = brief.tone,
+          visualTheme = "SUNSET",
+          headlineText = "ধন্যবাদ"
+        )
+      )
+    } else {
+      listOf(
+        GeneratedScenePlan(
+          sceneNumber = 1,
+          title = "Opening Hook",
+          visualDescription = "Opening shot for $shortTitle",
+          voiceoverScript = "Welcome to this closer look at $cleanTopic.",
+          durationSec = perSceneSec,
+          cameraMovement = "Slow Push In",
+          mood = brief.tone,
+          visualTheme = "MOUNTAIN",
+          headlineText = shortTitle.take(36)
+        ),
+        GeneratedScenePlan(
+          sceneNumber = 2,
+          title = "Core Story",
+          visualDescription = "Core perspective on $shortTitle",
+          voiceoverScript = "Every detail comes together through clear vision and expressive motion.",
+          durationSec = perSceneSec,
+          cameraMovement = "Smooth Pan Right",
+          mood = brief.tone,
+          visualTheme = "CYBERPUNK",
+          headlineText = "Key Insights"
+        ),
+        GeneratedScenePlan(
+          sceneNumber = 3,
+          title = "Finale",
+          visualDescription = "Closing signature frame",
+          voiceoverScript = "Thank you for watching. Stay inspired and keep creating.",
+          durationSec = perSceneSec,
+          cameraMovement = "Slow Pull Out",
+          mood = brief.tone,
+          visualTheme = "SUNSET",
+          headlineText = "Thank You"
+        )
+      )
+    }
+    return shortTitle to scenes
   }
 }

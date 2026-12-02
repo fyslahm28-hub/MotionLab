@@ -181,6 +181,7 @@ fun MotionLabRootApp() {
   val snackbarMessage by viewModel.snackbarMessage.collectAsState()
   val devBanner by devViewModel.statusBanner.collectAsState()
   val firestoreError by viewModel.firestoreError.collectAsState()
+  val appUpdateState by viewModel.appUpdateState.collectAsState()
   val snackbarHostState = remember { SnackbarHostState() }
 
   // Silently restore returning Google sessions without showing any login screen at startup
@@ -241,6 +242,12 @@ fun MotionLabRootApp() {
           .fillMaxSize()
           .padding(innerPadding)
       ) {
+        // Real-time In-App Auto Update top notification banner
+        com.example.motionlab.ui.components.InAppUpdateBanner(
+          updateState = appUpdateState,
+          onOpenUpdateDialog = { viewModel.openInAppUpdateDialog() }
+        )
+
         if (firestoreError != null) {
           Surface(
             color = MotionLabError.copy(alpha = 0.16f),
@@ -302,6 +309,13 @@ fun MotionLabRootApp() {
         }
       }
     }
+
+    // In-App Auto Update Modal Dialog (pops up automatically when a new cloud release is published)
+    com.example.motionlab.ui.components.InAppUpdateModalDialog(
+      updateState = appUpdateState,
+      onTriggerUpdate = { viewModel.triggerInAppUpdateDownloadAndInstall(context) },
+      onDismiss = { viewModel.dismissInAppUpdateDialog() }
+    )
 
     // Shared On-Demand Google Authentication Modal (shown ONLY when a Google-dependent feature requests it)
     val pendingRequest = googleAuthSession.pendingRequest

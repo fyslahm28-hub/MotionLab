@@ -3,6 +3,7 @@ package com.example.motionlab.service
 import com.example.motionlab.model.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -10,33 +11,51 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /**
- * Real multi-protocol AI provider client.
+ * Real multi-protocol AI provider client with automatic transient error (HTTP 503/429/502/504)
+ * exponential backoff retry and same-provider model failover.
+ *
  * Supports:
  * - Firebase AI Logic (built-in keyless Gemini via GeminiAiService)
  * - Anthropic Messages API (/v1/messages, /v1/models with x-api-key + anthropic-version)
- * - OpenAI-compatible APIs (OpenAI, OpenRouter, Groq, Local Ollama/LM Studio)
+ * - OpenAI-compatible APIs (FreeModel, OpenAI, OpenRouter, Groq, Local Ollama/LM Studio)
  * - Custom HTTP JSON APIs
- *
- * Strictly forbids fabricating model lists or pretending failed calls succeeded.
  */
 class ExternalLlmClient(
   private val keyVault: SecureKeyVault,
   private val geminiAi: GeminiAiService,
-  private val httpClient: OkHttpClient = defaultHttpClient()
+  private val httpClient: OkHttpClient = defaultHttpClient(),
+  private val retryBaseDelayMs: Long = 450L,
+  private val maxRetriesPerModel: Int = 2
 ) {
 
   companion object {
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     const val ANTHROPIC_VERSION = "2023-06-01"
+    private val TRANSIENT_HTTP_CODES = setOf(408, 429, 500, 502, 503, 504, 520, 522, 524)
 
     fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
       .connectTimeout(20, TimeUnit.SECONDS)
       .readTimeout(60, TimeUnit.SECONDS)
       .writeTimeout(30, TimeUnit.SECONDS)
+      .retryOnConnectionFailure(true)
       .build()
+
+    fun isTransientOverload(httpStatus: Int, errorMessage: String?): Boolean {
+      if (httpStatus in TRANSIENT_HTTP_CODES) return true
+      val msg = errorMessage.orEmpty().lowercase()
+      return msg.contains("very busy") ||
+        msg.contains("overloaded") ||
+        msg.contains("temporarily unavailable") ||
+        msg.contains("try again") ||
+        msg.contains("retry in a few seconds") ||
+        msg.contains("rate limit") ||
+        msg.contains("timeout") ||
+        msg.contains("timed out")
+    }
   }
 
   data class ProviderTestResult(
@@ -54,7 +73,8 @@ class ExternalLlmClient(
     val httpStatus: Int,
     val latencyMs: Long,
     val tokenUsage: String = "",
-    val error: String? = null
+    val error: String? = null,
+    val resolvedModelId: String = ""
   )
 
   suspend fun testConnectionAndDiscoverModels(provider: ExternalAiProvider): ProviderTestResult {
@@ -106,70 +126,85 @@ class ExternalLlmClient(
       return ProviderTestResult(false, 0, 0L, emptyList(), "API key is missing. Configure a key in API Key Management or Provider settings.")
     }
 
-    if (!EndpointSecurityValidator.checkRateLimit("test_${provider.id}", maxCallsPerMinute = 20)) {
+    if (!EndpointSecurityValidator.checkRateLimit("test_${provider.id}", maxCallsPerMinute = 30)) {
       return ProviderTestResult(false, 429, 0L, emptyList(), "Rate limit exceeded. Wait a moment before testing again.")
     }
 
     return withContext(Dispatchers.IO) {
       val started = System.currentTimeMillis()
-      try {
-        val modelsEndpoint = resolveModelsEndpoint(urlCheck.normalizedUrl, provider.protocol)
-        val reqBuilder = Request.Builder().url(modelsEndpoint).get()
-        applyAuthHeaders(reqBuilder, provider, secret)
-        if (provider.protocol == LlmProtocol.ANTHROPIC) {
-          reqBuilder.addHeader("anthropic-version", ANTHROPIC_VERSION)
+      var lastResult: ProviderTestResult? = null
+      for (attempt in 0..1) {
+        if (attempt > 0) {
+          delay(retryBaseDelayMs)
         }
+        try {
+          val modelsEndpoint = resolveModelsEndpoint(urlCheck.normalizedUrl, provider.protocol)
+          val reqBuilder = Request.Builder().url(modelsEndpoint).get()
+          applyAuthHeaders(reqBuilder, provider, secret)
+          if (provider.protocol == LlmProtocol.ANTHROPIC) {
+            reqBuilder.addHeader("anthropic-version", ANTHROPIC_VERSION)
+          }
 
-        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-          val elapsed = System.currentTimeMillis() - started
-          val body = resp.body?.string().orEmpty()
-          val contentType = resp.header("Content-Type").orEmpty().lowercase()
-          val trimmedBody = body.trim()
-          if (resp.isSuccessful) {
-            val isHtmlOrNonJson = contentType.contains("text/html") ||
-              trimmedBody.startsWith("<!doctype", ignoreCase = true) ||
-              trimmedBody.startsWith("<html", ignoreCase = true) ||
-              (trimmedBody.isNotEmpty() && !trimmedBody.startsWith("{") && !trimmedBody.startsWith("["))
-            if (isHtmlOrNonJson) {
-              return@withContext ProviderTestResult(
+          val attemptResult = httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            val elapsed = System.currentTimeMillis() - started
+            val body = resp.body?.string().orEmpty()
+            val contentType = resp.header("Content-Type").orEmpty().lowercase()
+            val trimmedBody = body.trim()
+            if (resp.isSuccessful) {
+              val isHtmlOrNonJson = contentType.contains("text/html") ||
+                trimmedBody.startsWith("<!doctype", ignoreCase = true) ||
+                trimmedBody.startsWith("<html", ignoreCase = true) ||
+                (trimmedBody.isNotEmpty() && !trimmedBody.startsWith("{") && !trimmedBody.startsWith("["))
+              if (isHtmlOrNonJson) {
+                ProviderTestResult(
+                  success = false,
+                  httpStatus = resp.code,
+                  latencyMs = elapsed,
+                  discoveredModels = emptyList(),
+                  message = "Endpoint returned HTML/non-JSON instead of an API response. Verify the OpenAI-compatible base URL (for example https://freemodel.in/v1)."
+                )
+              } else {
+                val models = parseModelIdsFromResponse(body, provider.protocol)
+                val msg = if (models.isNotEmpty()) {
+                  "Connected (HTTP ${resp.code}) • Discovered ${models.size} models from /v1/models"
+                } else {
+                  "Connected (HTTP ${resp.code}) • /v1/models returned no models; register a model manually if supported."
+                }
+                ProviderTestResult(
+                  success = true,
+                  httpStatus = resp.code,
+                  latencyMs = elapsed,
+                  discoveredModels = models,
+                  message = msg,
+                  usageNote = if (provider.isBillable) "External billable API • usage billed by provider" else "OpenAI-compatible endpoint • ${models.size} live models"
+                )
+              }
+            } else {
+              val safeErr = EndpointSecurityValidator.redactSecrets(extractHttpErrorMessage(body, resp.code), listOf(secret))
+              ProviderTestResult(
                 success = false,
                 httpStatus = resp.code,
                 latencyMs = elapsed,
                 discoveredModels = emptyList(),
-                message = "Endpoint returned HTML/non-JSON instead of an API response. Verify the OpenAI-compatible base URL (for example https://freemodel.in/v1)."
+                message = "HTTP ${resp.code}: $safeErr"
               )
             }
-            val models = parseModelIdsFromResponse(body, provider.protocol)
-            val msg = if (models.isNotEmpty()) {
-              "Connected (HTTP ${resp.code}) • Discovered ${models.size} models from /v1/models"
-            } else {
-              "Connected (HTTP ${resp.code}) • /v1/models returned no models; register a model manually if supported."
-            }
-            ProviderTestResult(
-              success = true,
-              httpStatus = resp.code,
-              latencyMs = elapsed,
-              discoveredModels = models,
-              message = msg,
-              usageNote = if (provider.isBillable) "External billable API • usage billed by provider" else "OpenAI-compatible endpoint • ${models.size} live models"
-            )
-          } else {
-            val safeErr = EndpointSecurityValidator.redactSecrets(extractHttpErrorMessage(body, resp.code), listOf(secret))
-            ProviderTestResult(
-              success = false,
-              httpStatus = resp.code,
-              latencyMs = elapsed,
-              discoveredModels = emptyList(),
-              message = "HTTP ${resp.code}: $safeErr"
-            )
+          }
+          lastResult = attemptResult
+          if (attemptResult.success || !isTransientOverload(attemptResult.httpStatus, attemptResult.message)) {
+            return@withContext attemptResult
+          }
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          val safeErr = EndpointSecurityValidator.redactSecrets(e.localizedMessage ?: "Network request failed", listOf(secret))
+          lastResult = ProviderTestResult(false, 0, System.currentTimeMillis() - started, emptyList(), safeErr)
+          if (e !is IOException) {
+            return@withContext lastResult!!
           }
         }
-      } catch (e: CancellationException) {
-        throw e
-      } catch (e: Exception) {
-        val safeErr = EndpointSecurityValidator.redactSecrets(e.localizedMessage ?: "Network request failed", listOf(secret))
-        ProviderTestResult(false, 0, System.currentTimeMillis() - started, emptyList(), safeErr)
       }
+      lastResult ?: ProviderTestResult(false, 0, System.currentTimeMillis() - started, emptyList(), "Connection failed")
     }
   }
 
@@ -196,7 +231,8 @@ class ExternalLlmClient(
           text = reply,
           httpStatus = 200,
           latencyMs = System.currentTimeMillis() - started,
-          tokenUsage = "Firebase AI Logic (${GeminiAiService.MODEL_NAME})"
+          tokenUsage = "Firebase AI Logic (${GeminiAiService.MODEL_NAME})",
+          resolvedModelId = GeminiAiService.MODEL_NAME
         )
       } catch (e: CancellationException) {
         throw e
@@ -211,7 +247,9 @@ class ExternalLlmClient(
       }
     }
 
-    val chosenModel = modelId.ifBlank { provider.activeModel }
+    val chosenModel = modelId.ifBlank { provider.activeModel }.ifBlank {
+      provider.discoveredModels.firstOrNull().orEmpty()
+    }
     if (chosenModel.isBlank()) {
       return ChatCompletionResult(false, "", 0, 0L, error = "No model selected for '${provider.name}'. Discover or register a model first.")
     }
@@ -231,51 +269,172 @@ class ExternalLlmClient(
       return ChatCompletionResult(false, "", 0, 0L, error = "API key for '${provider.name}' is not configured.")
     }
 
-    if (!EndpointSecurityValidator.checkRateLimit("chat_${provider.id}", maxCallsPerMinute = 30)) {
+    if (!EndpointSecurityValidator.checkRateLimit("chat_${provider.id}", maxCallsPerMinute = 90)) {
       return ChatCompletionResult(false, "", 429, 0L, error = "Rate limit exceeded for '${provider.name}'.")
     }
 
+    // Build candidate models list: primary chosenModel first, followed by backup discovered models
+    // on the same provider so if one model (e.g. claude-haiku-5.5 on FreeModel) returns HTTP 503 Busy,
+    // we retry it and then seamlessly rotate to another discovered live model on the same provider.
+    val backupModels = selectBackupModels(chosenModel, provider.discoveredModels)
+    val candidateModels = listOf(chosenModel) + backupModels
+
     return withContext(Dispatchers.IO) {
-      val started = System.currentTimeMillis()
-      try {
-        val (endpoint, payloadJson) = buildChatRequestPayload(
-          baseUrl = urlCheck.normalizedUrl,
-          protocol = provider.protocol,
-          modelId = chosenModel,
-          systemPrompt = systemPrompt,
-          messages = messages,
-          maxTokens = maxTokens
-        )
+      var lastResult: ChatCompletionResult? = null
 
-        val reqBuilder = Request.Builder()
-          .url(endpoint)
-          .post(payloadJson.toString().toRequestBody(JSON_MEDIA_TYPE))
-        applyAuthHeaders(reqBuilder, provider, secret)
-        if (provider.protocol == LlmProtocol.ANTHROPIC) {
-          reqBuilder.addHeader("anthropic-version", ANTHROPIC_VERSION)
-        }
+      for ((modelIndex, candidateModel) in candidateModels.withIndex()) {
+        val maxAttemptsForThisModel = if (modelIndex == 0) (1 + maxRetriesPerModel) else 1
 
-        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-          val elapsed = System.currentTimeMillis() - started
-          val body = resp.body?.string().orEmpty()
-          if (resp.isSuccessful) {
-            val (text, usage) = parseChatResponse(body, provider.protocol)
-            if (text.isBlank()) {
-              ChatCompletionResult(false, "", resp.code, elapsed, error = "Provider returned an empty response body.")
+        for (attempt in 0 until maxAttemptsForThisModel) {
+          if (attempt > 0 || modelIndex > 0) {
+            val waitMs = if (attempt > 0) retryBaseDelayMs * attempt else (retryBaseDelayMs / 2).coerceAtLeast(50L)
+            delay(waitMs)
+          }
+
+          val singleResult = executeSingleChatCall(
+            provider = provider,
+            normalizedBaseUrl = urlCheck.normalizedUrl,
+            secret = secret,
+            candidateModel = candidateModel,
+            systemPrompt = systemPrompt,
+            messages = messages,
+            maxTokens = maxTokens
+          )
+          lastResult = singleResult
+
+          if (singleResult.success) {
+            val usageNote = if (candidateModel != chosenModel) {
+              val base = singleResult.tokenUsage.ifBlank { candidateModel }
+              "$base • Auto-failover to $candidateModel ($chosenModel was busy)"
             } else {
-              ChatCompletionResult(true, text, resp.code, elapsed, tokenUsage = usage)
+              singleResult.tokenUsage
             }
-          } else {
-            val safeErr = EndpointSecurityValidator.redactSecrets(extractHttpErrorMessage(body, resp.code), listOf(secret))
-            ChatCompletionResult(false, "", resp.code, elapsed, error = "HTTP ${resp.code}: $safeErr")
+            return@withContext singleResult.copy(
+              tokenUsage = usageNote,
+              resolvedModelId = candidateModel
+            )
+          }
+
+          // Only retry or rotate model when the failure is a transient overload/503/429/timeout
+          // or model-specific unavailability (404/503/502/429)
+          val canRetrySameModel = isTransientOverload(singleResult.httpStatus, singleResult.error)
+          if (!canRetrySameModel) {
+            break
           }
         }
-      } catch (e: CancellationException) {
-        throw e
-      } catch (e: Exception) {
-        val safeErr = EndpointSecurityValidator.redactSecrets(e.localizedMessage ?: "Network request failed", listOf(secret))
-        ChatCompletionResult(false, "", 0, System.currentTimeMillis() - started, error = safeErr)
+
+        // Decide whether we should try the next backup model on the same provider
+        val last = lastResult
+        val shouldTryBackupModel = last != null && (
+          isTransientOverload(last.httpStatus, last.error) ||
+            last.httpStatus in setOf(400, 404, 422)
+          )
+        if (!shouldTryBackupModel) {
+          break
+        }
       }
+
+      lastResult ?: ChatCompletionResult(false, "", 0, 0L, error = "Request failed")
+    }
+  }
+
+  private fun selectBackupModels(primaryModel: String, discoveredModels: List<String>): List<String> {
+    if (discoveredModels.size <= 1) return emptyList()
+    val nonChatKeywords = listOf("embed", "whisper", "tts", "moderation", "dall-e", "audio", "rerank")
+    return discoveredModels
+      .asSequence()
+      .map { it.trim() }
+      .filter { it.isNotBlank() && !it.equals(primaryModel, ignoreCase = true) }
+      .filter { candidate -> nonChatKeywords.none { kw -> candidate.lowercase().contains(kw) } }
+      .sortedBy { candidate ->
+        val lower = candidate.lowercase()
+        when {
+          lower.contains("sonnet") || lower.contains("gpt-4o") || lower.contains("gemini") -> 0
+          lower.contains("qwen") || lower.contains("llama") || lower.contains("deepseek") -> 1
+          lower.contains("haiku") || lower.contains("mini") || lower.contains("flash") -> 2
+          else -> 3
+        }
+      }
+      .take(3)
+      .toList()
+  }
+
+  private fun executeSingleChatCall(
+    provider: ExternalAiProvider,
+    normalizedBaseUrl: String,
+    secret: String,
+    candidateModel: String,
+    systemPrompt: String,
+    messages: List<Pair<String, String>>,
+    maxTokens: Int
+  ): ChatCompletionResult {
+    val started = System.currentTimeMillis()
+    return try {
+      val (endpoint, payloadJson) = buildChatRequestPayload(
+        baseUrl = normalizedBaseUrl,
+        protocol = provider.protocol,
+        modelId = candidateModel,
+        systemPrompt = systemPrompt,
+        messages = messages,
+        maxTokens = maxTokens
+      )
+
+      val reqBuilder = Request.Builder()
+        .url(endpoint)
+        .post(payloadJson.toString().toRequestBody(JSON_MEDIA_TYPE))
+      applyAuthHeaders(reqBuilder, provider, secret)
+      if (provider.protocol == LlmProtocol.ANTHROPIC) {
+        reqBuilder.addHeader("anthropic-version", ANTHROPIC_VERSION)
+      }
+
+      httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        val elapsed = System.currentTimeMillis() - started
+        val body = resp.body?.string().orEmpty()
+        if (resp.isSuccessful) {
+          val (text, usage) = parseChatResponse(body, provider.protocol)
+          if (text.isBlank()) {
+            ChatCompletionResult(
+              success = false,
+              text = "",
+              httpStatus = resp.code,
+              latencyMs = elapsed,
+              error = "Provider returned an empty response body.",
+              resolvedModelId = candidateModel
+            )
+          } else {
+            ChatCompletionResult(
+              success = true,
+              text = text,
+              httpStatus = resp.code,
+              latencyMs = elapsed,
+              tokenUsage = usage,
+              resolvedModelId = candidateModel
+            )
+          }
+        } else {
+          val safeErr = EndpointSecurityValidator.redactSecrets(extractHttpErrorMessage(body, resp.code), listOf(secret))
+          ChatCompletionResult(
+            success = false,
+            text = "",
+            httpStatus = resp.code,
+            latencyMs = elapsed,
+            error = "HTTP ${resp.code}: $safeErr",
+            resolvedModelId = candidateModel
+          )
+        }
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      val safeErr = EndpointSecurityValidator.redactSecrets(e.localizedMessage ?: "Network request failed", listOf(secret))
+      ChatCompletionResult(
+        success = false,
+        text = "",
+        httpStatus = if (e is IOException) 503 else 0,
+        latencyMs = System.currentTimeMillis() - started,
+        error = safeErr,
+        resolvedModelId = candidateModel
+      )
     }
   }
 

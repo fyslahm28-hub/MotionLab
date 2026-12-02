@@ -75,8 +75,11 @@ class MotionLabViewModel(
   val licenseService: LicenseService,
   val googleAuthManager: SharedGoogleAuthManager,
   val unifiedAi: UnifiedAiService? = null,
-  val providerRegistry: ActiveAiProviderRegistry? = null
+  val providerRegistry: ActiveAiProviderRegistry? = null,
+  val appUpdateService: AppUpdateService = AppUpdateService(appContext)
 ) : ViewModel() {
+
+  val appUpdateState: StateFlow<InAppUpdateState> = appUpdateService.state
 
   val aiProviders: StateFlow<List<ExternalAiProvider>> =
     providerRegistry?.providers ?: MutableStateFlow(emptyList())
@@ -1624,6 +1627,97 @@ class MotionLabViewModel(
         suspended = cur.isSuspended
       )
       if (res.isFailure) showSnackbar("Update failed: ${res.exceptionOrNull()?.localizedMessage}")
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // In-App Auto Update System Controls
+  // ------------------------------------------------------------------
+  fun checkForAppUpdatesNow() {
+    viewModelScope.launch {
+      val res = appUpdateService.checkForUpdatesNow(manualTrigger = true)
+      if (res.isSuccess) {
+        val state = appUpdateService.state.value
+        showSnackbar(state.statusMessage)
+      } else {
+        showSnackbar(res.exceptionOrNull()?.localizedMessage ?: "Failed to check for updates.")
+      }
+    }
+  }
+
+  fun setAutoUpdateCheckEnabled(enabled: Boolean) {
+    appUpdateService.setAutoCheckEnabled(enabled)
+    showSnackbar(if (enabled) "In-App Auto-Update check enabled" else "In-App Auto-Update check paused")
+  }
+
+  fun setAutoUpdateDownloadEnabled(enabled: Boolean) {
+    appUpdateService.setAutoDownloadEnabled(enabled)
+    showSnackbar(if (enabled) "Auto-download updates enabled" else "Auto-download updates disabled")
+  }
+
+  fun setUpdateChannel(channel: String) {
+    appUpdateService.setUpdateChannel(channel)
+    showSnackbar("Switched update channel to $channel")
+  }
+
+  fun setCustomUpdateManifestUrl(url: String) {
+    appUpdateService.setCustomManifestUrl(url)
+    showSnackbar("Saved custom update manifest URL")
+  }
+
+  fun triggerInAppUpdateDownloadAndInstall(context: Context) {
+    viewModelScope.launch {
+      val res = appUpdateService.startUpdateDownloadAndHandoff(context)
+      if (res.isFailure) {
+        showSnackbar(res.exceptionOrNull()?.localizedMessage ?: "Update download failed.")
+      }
+    }
+  }
+
+  fun dismissInAppUpdateDialog() {
+    appUpdateService.dismissUpdateDialog()
+  }
+
+  fun openInAppUpdateDialog() {
+    appUpdateService.openUpdateDialog()
+  }
+
+  fun adminPublishAppUpdate(
+    versionCode: Int,
+    versionName: String,
+    channel: String,
+    downloadUrl: String,
+    releaseNotes: String,
+    mandatory: Boolean
+  ) {
+    googleAuthManager.requestAuthIfNeeded(
+      featureName = "Admin In-App Update Publisher",
+      reason = "Verify your administrator Google account to publish a live in-app update.",
+      requiredScope = GoogleOAuthScope.CLOUD_SYNC
+    ) {
+      viewModelScope.launch {
+        val adminEmail = googleAuthManager.session.value.email.ifBlank { _licenseState.value.ownerEmail }
+        val res = appUpdateService.publishAdminRelease(
+          versionCode = versionCode,
+          versionName = versionName,
+          channel = channel,
+          downloadUrl = downloadUrl,
+          releaseNotes = releaseNotes,
+          mandatory = mandatory,
+          autoDownloadWifi = true,
+          adminEmail = adminEmail
+        )
+        if (res.isSuccess) {
+          val published = res.getOrThrow()
+          repository.logAuditEvent(
+            "APP_RELEASE_PUBLISHED",
+            "Published In-App Update v${published.versionName} (Build ${published.versionCode})"
+          )
+          showSnackbar("Published In-App Auto Update v${published.versionName} (Build ${published.versionCode})!")
+        } else {
+          showSnackbar("Failed to publish update: ${res.exceptionOrNull()?.localizedMessage}")
+        }
+      }
     }
   }
 

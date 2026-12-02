@@ -840,4 +840,132 @@ class DeveloperEnvironmentTest {
       licenseService.hasPermission(effectiveExpired, com.example.motionlab.model.FeaturePermission.AI_CODE_BRIDGE)
     )
   }
+
+  @Test
+  fun testFreeModelHttp503AutoRetryModelFailoverAndInAppAutoUpdate() = runBlocking {
+    val vaultKey = "vault_freemodel_503_test"
+    keyVault.storeKey(vaultKey, "fm_live_test_503_key", "FreeModel 503 Test")
+    val jsonMediaType = okhttp3.MediaType.Companion.run { "application/json; charset=utf-8".toMediaType() }
+
+    val attemptedModels = mutableListOf<String>()
+    val busyThenFailoverHttp = okhttp3.OkHttpClient.Builder()
+      .addInterceptor { chain ->
+        val req = chain.request()
+        val bodyBuf = okio.Buffer()
+        req.body?.writeTo(bodyBuf)
+        val reqJson = org.json.JSONObject(bodyBuf.readUtf8())
+        val requestedModel = reqJson.optString("model")
+        attemptedModels.add(requestedModel)
+
+        if (requestedModel == "claude-haiku-5.5") {
+          // Simulate FreeModel claude-haiku-5.5 returning HTTP 503 Busy
+          val errJson = """{"error":{"message":"The API is very busy right now. Please retry in a few seconds."}}"""
+          okhttp3.Response.Builder()
+            .request(req)
+            .protocol(okhttp3.Protocol.HTTP_1_1)
+            .code(503)
+            .message("Service Unavailable")
+            .header("Content-Type", "application/json")
+            .body(okhttp3.ResponseBody.Companion.run { errJson.toResponseBody(jsonMediaType) })
+            .build()
+        } else {
+          // Backup discovered model on FreeModel succeeds!
+          val planJson = """
+            {"projectTitle":"বাংলা ডকুমেন্টারি","summary":"সফলভাবে তৈরি","musicMood":"Cinematic","suggestedFilter":"CINEMATIC","scenes":[{"sceneNumber":1,"title":"প্রথম দৃশ্য","visualDescription":"Opening shot","voiceoverScript":"স্বাগতম আমাদের ভিডিওতে।","durationSec":6,"cameraMovement":"Slow Push In","mood":"Dramatic","visualTheme":"MOUNTAIN","headlineText":"স্বাগতম"}]}
+          """.trimIndent()
+          val chatResp = org.json.JSONObject()
+            .put("choices", org.json.JSONArray().put(org.json.JSONObject().put("message", org.json.JSONObject().put("content", planJson))))
+            .toString()
+          okhttp3.Response.Builder()
+            .request(req)
+            .protocol(okhttp3.Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .header("Content-Type", "application/json")
+            .body(okhttp3.ResponseBody.Companion.run { chatResp.toResponseBody(jsonMediaType) })
+            .build()
+        }
+      }
+      .build()
+
+    val fastClient = ExternalLlmClient(
+      keyVault = keyVault,
+      geminiAi = GeminiAiService(),
+      httpClient = busyThenFailoverHttp,
+      retryBaseDelayMs = 10L,
+      maxRetriesPerModel = 1
+    )
+
+    val freeModelProvider = ExternalAiProvider(
+      id = "prov_freemodel",
+      name = "FreeModel",
+      protocol = LlmProtocol.OPENAI_COMPATIBLE,
+      baseUrl = "https://freemodel.in/v1",
+      authMethod = AuthMethod.BEARER_TOKEN,
+      vaultKeyId = vaultKey,
+      selectedModel = "claude-haiku-5.5",
+      discoveredModels = listOf("claude-haiku-5.5", "qwen-2.5-72b-instruct"),
+      connectionStatus = ConnectionStatus.CONNECTED,
+      enabled = true
+    )
+
+    // 1. Verify ExternalLlmClient retries claude-haiku-5.5 on HTTP 503 and automatically fails over to qwen-2.5-72b-instruct
+    val chatRes = fastClient.sendChatCompletion(
+      provider = freeModelProvider,
+      modelId = "claude-haiku-5.5",
+      systemPrompt = "Director",
+      messages = listOf("user" to "Create storyboard")
+    )
+    assertTrue("Should succeed via backup model failover after 503", chatRes.success)
+    assertEquals("qwen-2.5-72b-instruct", chatRes.resolvedModelId)
+    assertTrue("Should have retried claude-haiku-5.5 then rotated to qwen-2.5-72b-instruct", attemptedModels.size >= 3)
+
+    // 2. Verify UnifiedAiService never fails with HTTP 503 even if ALL external models return 503
+    val always503Http = okhttp3.OkHttpClient.Builder()
+      .addInterceptor { chain ->
+        val errJson = """{"error":{"message":"The API is very busy right now."}}"""
+        okhttp3.Response.Builder()
+          .request(chain.request())
+          .protocol(okhttp3.Protocol.HTTP_1_1)
+          .code(503)
+          .message("Service Unavailable")
+          .header("Content-Type", "application/json")
+          .body(okhttp3.ResponseBody.Companion.run { errJson.toResponseBody(jsonMediaType) })
+          .build()
+      }
+      .build()
+    val always503Client = ExternalLlmClient(keyVault, GeminiAiService(), always503Http, retryBaseDelayMs = 5L, maxRetriesPerModel = 1)
+    val registry = ActiveAiProviderRegistry(context, keyVault)
+    registry.upsertProvider(freeModelProvider)
+    registry.setGlobalDefaultProvider("prov_freemodel")
+    val resilientUnifiedAi = UnifiedAiService(GeminiAiService(), always503Client, registry)
+
+    val brief = com.example.motionlab.model.CreativeBrief(
+      prompt = "ধৈর্য ধরুন, দোয়া করুন",
+      style = "Cinematic Documentary",
+      durationSeconds = 15,
+      aspectRatio = com.example.motionlab.model.AspectRatio.RATIO_9_16,
+      language = "Bengali"
+    )
+    val resilientPlan = resilientUnifiedAi.generateProductionPlan(brief)
+    assertTrue("Autonomous production plan must never fail on 503", resilientPlan.scenes.size >= 3)
+    assertTrue(resilientPlan.scenes.first().voiceoverScript.isNotBlank())
+
+    // 3. Verify In-App Auto Update System detects newer version and parses release manifest
+    val updateService = AppUpdateService(context)
+    val parsedManifest = updateService.parseManifestJsonString(
+      """{"versionCode": 99, "versionName": "2.5.0", "channel": "STABLE", "downloadUrl": "https://example.com/motionlab-v2.5.0.apk", "releaseNotes": "Auto-update release", "mandatory": true}"""
+    )
+    assertNotNull(parsedManifest)
+    assertEquals(99, parsedManifest!!.versionCode)
+    assertEquals("2.5.0", parsedManifest.versionName)
+
+    updateService.applyDiscoveredRelease(parsedManifest, manualTrigger = false)
+    val updateState = updateService.state.value
+    assertTrue("Update must be marked available when remote versionCode > installedVersionCode", updateState.isUpdateAvailable)
+    assertTrue("Update dialog must trigger automatically", updateState.showUpdateDialog)
+    assertEquals("2.5.0", updateState.latestRelease?.versionName)
+
+    keyVault.deleteKey(vaultKey)
+  }
 }

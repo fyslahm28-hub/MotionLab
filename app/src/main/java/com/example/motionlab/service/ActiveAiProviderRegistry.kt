@@ -41,6 +41,16 @@ class ActiveAiProviderRegistry(
     }
   }
 
+  fun upsertProvider(provider: ExternalAiProvider) {
+    val cur = _providers.value
+    val updated = if (cur.any { it.id == provider.id }) {
+      cur.map { if (it.id == provider.id) provider else it }
+    } else {
+      cur + provider
+    }
+    updateProviders(updated)
+  }
+
   fun setGlobalDefaultProvider(providerId: String) {
     val clean = providerId.trim()
     if (clean.isBlank()) return
