@@ -1,7 +1,6 @@
 package com.example
 
 import androidx.test.core.app.ApplicationProvider
-import com.example.motionlab.engine.SampleData
 import com.example.motionlab.model.*
 import com.example.motionlab.service.*
 import kotlinx.coroutines.runBlocking
@@ -346,7 +345,7 @@ class DeveloperEnvironmentTest {
     assertEquals("Closing CTA", scenes[1].title)
 
     // 2. Selective narration replacement fails honestly (no crash, no fake audio) when selected external provider lacks an API key
-    val baseProject = SampleData.sampleMountainProject
+    val baseProject = MotionLabProject.createEmpty(id = "test_narration_proj", title = "Test Narration Project")
     val unconfiguredVoiceProv = VoiceProviderConfig(
       id = "voice_elevenlabs_unconfigured",
       name = "ElevenLabs",
@@ -385,5 +384,80 @@ class DeveloperEnvironmentTest {
     assertFalse("Unsafe code with eval/fetch/process.env must be blocked", unsafeResult.isValid)
     assertFalse(unsafeResult.securityCheckPassed)
     assertNotNull(unsafeResult.error)
+  }
+
+  @Test
+  fun testSharedGoogleAuthOneTimeReuseIncrementalScopeAndIndependence() {
+    val authMgr = com.example.motionlab.firebase.SharedGoogleAuthManager(
+      appContext = context,
+      firebaseAuth = null
+    )
+
+    // 1. Startup never forces Google login
+    assertFalse(authMgr.isSignedIn())
+    assertNull("No login modal should be open at startup", authMgr.session.value.pendingRequest)
+
+    // 2. API-key vault works completely independently even when Google is disconnected
+    assertTrue(keyVault.storeKey("vault_independent_test", "demo-independent-key-1234", "Anthropic"))
+    assertEquals("demo-independent-key-1234", keyVault.getKey("vault_independent_test"))
+
+    // 3. First Google-dependent feature triggers shared login modal; cancelling restores cleanly
+    var cloudActionRan = false
+    var cancelledCalled = false
+    authMgr.requestAuthIfNeeded(
+      featureName = "Cloud Project Sync",
+      reason = "Sync projects",
+      requiredScope = com.example.motionlab.firebase.GoogleOAuthScope.CLOUD_SYNC,
+      onCancelled = { cancelledCalled = true },
+      onAuthorized = { cloudActionRan = true }
+    )
+    assertNotNull(authMgr.session.value.pendingRequest)
+    assertFalse(authMgr.session.value.pendingRequest!!.isIncrementalScopeOnly)
+    assertFalse(cloudActionRan)
+
+    authMgr.cancelPendingRequest()
+    assertTrue(cancelledCalled)
+    assertNull(authMgr.session.value.pendingRequest)
+
+    // 4. After one-time sign-in, multiple Google-dependent features reuse the session immediately without prompting again
+    authMgr.setTestSessionState(uid = "uid_creator_1", email = "creator@example.com", displayName = "Creator")
+    assertTrue(authMgr.isSignedIn())
+
+    var featureARan = false
+    var featureBRan = false
+    authMgr.requestAuthIfNeeded("Cloud Project Sync", "Sync", com.example.motionlab.firebase.GoogleOAuthScope.CLOUD_SYNC) {
+      featureARan = true
+    }
+    authMgr.requestAuthIfNeeded("Developer Cloud Sync", "Sync dev", com.example.motionlab.firebase.GoogleOAuthScope.CLOUD_SYNC) {
+      featureBRan = true
+    }
+    assertTrue("Feature A should run immediately on shared session", featureARan)
+    assertTrue("Feature B should reuse shared session without prompting again", featureBRan)
+    assertNull("No login modal should appear when session already has scope", authMgr.session.value.pendingRequest)
+
+    // 5. Additional scope requests ONLY incremental permission (never full re-login)
+    var driveBackupRan = false
+    authMgr.requestAuthIfNeeded(
+      featureName = "Google Drive Backup",
+      reason = "Export to Drive",
+      requiredScope = com.example.motionlab.firebase.GoogleOAuthScope.GOOGLE_DRIVE_BACKUP
+    ) {
+      driveBackupRan = true
+    }
+    val incReq = authMgr.session.value.pendingRequest
+    assertNotNull(incReq)
+    assertTrue("Must request ONLY incremental scope, not full sign-in", incReq!!.isIncrementalScopeOnly)
+    assertFalse(driveBackupRan)
+
+    authMgr.approveIncrementalScope()
+    assertTrue("Callback must run after incremental scope approval", driveBackupRan)
+    assertTrue(authMgr.hasScope(com.example.motionlab.firebase.GoogleOAuthScope.GOOGLE_DRIVE_BACKUP))
+    assertNull(authMgr.session.value.pendingRequest)
+
+    // 6. Disconnecting clears Google session while leaving API-key vault untouched
+    authMgr.setTestSessionState(uid = null)
+    assertFalse(authMgr.isSignedIn())
+    assertEquals("API keys must remain intact after Google disconnect", "demo-independent-key-1234", keyVault.getKey("vault_independent_test"))
+    keyVault.deleteKey("vault_independent_test")
   }
 }

@@ -128,11 +128,7 @@ class AiProductionAgentService(
       var cursorMs = 0L
 
       aiPlan.scenes.forEachIndexed { idx, sc ->
-        val drawableRes = when (sc.visualTheme.uppercase()) {
-          "CYBERPUNK" -> R.drawable.sample_cyberpunk
-          "SUNSET" -> R.drawable.sample_sunset
-          else -> R.drawable.sample_scenic_mountain
-        }
+        val drawableRes = 0
         val durMs = (sc.durationSec.coerceIn(3, 20) * 1000L)
         scenes.add(
           StoryboardScene(
@@ -302,7 +298,7 @@ class AiProductionAgentService(
         )
       )
 
-      val coverRes = clips.firstOrNull()?.thumbnailRes ?: R.drawable.sample_scenic_mountain
+      val coverRes = clips.firstOrNull()?.thumbnailRes ?: 0
       val project = MotionLabProject(
         id = "proj_ai_${System.currentTimeMillis()}",
         title = aiPlan.projectTitle,

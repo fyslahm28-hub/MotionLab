@@ -1,24 +1,23 @@
 package com.example.motionlab.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.MovieCreation
-import androidx.compose.material.icons.filled.Subtitles
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -29,242 +28,220 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.credentials.CredentialManager
 import com.example.R
-import com.example.motionlab.firebase.attemptAutoSignIn
-import com.example.motionlab.firebase.onGoogleSignInClicked
+import com.example.motionlab.firebase.GoogleAuthRequest
+import com.example.motionlab.firebase.GoogleAuthSessionState
 import com.example.motionlab.ui.theme.*
 
+/**
+ * Shared, on-demand Google Authentication interface for MOTIONLAB AI.
+ *
+ * Shown ONLY when the user accesses a Google-dependent feature (or clicks Connect in Settings):
+ * - Mode 1 (Full One-Time Sign-In): Signs in once with Google and reuses the session across all features.
+ * - Mode 2 (Incremental Scope Request): Already signed in — requests ONLY the newly needed permission
+ *   without repeating full Google Sign-In.
+ * - Cancelling ALWAYS returns cleanly to the previous screen with all local & API-key features usable.
+ */
 @Composable
-fun AuthScreen(
-  onAuthSuccess: () -> Unit
+fun SharedGoogleAuthModal(
+  session: GoogleAuthSessionState,
+  request: GoogleAuthRequest,
+  onSignInClicked: (android.content.Context, CredentialManager, kotlinx.coroutines.CoroutineScope) -> Unit,
+  onApproveIncrementalScope: () -> Unit,
+  onCancel: () -> Unit
 ) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
   val credentialManager = remember(context) { CredentialManager.create(context) }
 
-  var isCheckingAuto by remember { mutableStateOf(true) }
-  var isSigningIn by remember { mutableStateOf(false) }
-  var errorMessage by remember { mutableStateOf<String?>(null) }
-
-  LaunchedEffect(Unit) {
-    attemptAutoSignIn(
-      context = context,
-      credentialManager = credentialManager,
-      onAuthSuccess = {
-        isCheckingAuto = false
-        onAuthSuccess()
-      },
-      onUnauthenticated = {
-        isCheckingAuto = false
-      },
-      scope = scope
-    )
+  BackHandler(enabled = true) {
+    if (!session.isSigningIn) onCancel()
   }
 
   Box(
     modifier = Modifier
       .fillMaxSize()
-      .background(
-        Brush.verticalGradient(
-          listOf(MotionLabBackground, Color(0xFF0E211B), MotionLabBackground)
-        )
-      )
-      .systemBarsPadding()
-      .padding(24.dp),
+      .background(Color.Black.copy(alpha = 0.72f))
+      .clickable(enabled = !session.isSigningIn) { onCancel() }
+      .padding(20.dp),
     contentAlignment = Alignment.Center
   ) {
-    Column(
+    Surface(
+      shape = RoundedCornerShape(22.dp),
+      color = MotionLabSurface,
       modifier = Modifier
         .fillMaxWidth()
-        .widthIn(max = 440.dp),
-      horizontalAlignment = Alignment.CenterHorizontally
+        .widthIn(max = 420.dp)
+        .border(1.dp, MotionLabAccent.copy(alpha = 0.38f), RoundedCornerShape(22.dp))
+        .clickable(enabled = false) {}
+        .testTag("shared_google_auth_modal")
     ) {
-      Box(
-        modifier = Modifier
-          .size(92.dp)
-          .clip(RoundedCornerShape(24.dp))
-          .background(MotionLabElevated)
-          .border(1.5.dp, MotionLabAccent.copy(alpha = 0.45f), RoundedCornerShape(24.dp))
-          .padding(14.dp),
-        contentAlignment = Alignment.Center
+      Column(
+        modifier = Modifier.padding(20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
       ) {
-        Image(
-          painter = painterResource(id = R.drawable.ic_motionlab_logo),
-          contentDescription = "MOTIONLAB AI Logo",
-          modifier = Modifier.fillMaxSize(),
-          contentScale = ContentScale.Fit
-        )
-      }
-
-      Spacer(modifier = Modifier.height(18.dp))
-
-      Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(
-          text = "MOTION",
-          color = MotionLabTextMain,
-          fontSize = 26.sp,
-          fontWeight = FontWeight.ExtraBold,
-          letterSpacing = 1.sp
-        )
-        Text(
-          text = "LAB AI",
-          color = MotionLabAccent,
-          fontSize = 26.sp,
-          fontWeight = FontWeight.ExtraBold,
-          letterSpacing = 1.sp
-        )
-      }
-
-      Spacer(modifier = Modifier.height(6.dp))
-
-      Text(
-        text = "Create. Edit. Direct. Automatically.",
-        color = MotionLabTextSecondary,
-        fontSize = 14.sp,
-        textAlign = TextAlign.Center
-      )
-
-      Spacer(modifier = Modifier.height(24.dp))
-
-      Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = MotionLabSurface,
-        modifier = Modifier
-          .fillMaxWidth()
-          .border(1.dp, MotionLabBorder, RoundedCornerShape(20.dp))
-      ) {
-        Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-          AuthFeatureItem(
-            icon = Icons.Filled.AutoAwesome,
-            title = "Real Gemini AI Production & Assistant",
-            desc = "Autonomous scripts, scene plans, voiceovers, and timeline edits powered by Firebase AI Logic."
-          )
-          AuthFeatureItem(
-            icon = Icons.Filled.MovieCreation,
-            title = "On-Device Video Editor & MP4 Renderer",
-            desc = "Multi-track timeline, filters, transitions, text overlays, and hardware H.264 MP4 rendering."
-          )
-          AuthFeatureItem(
-            icon = Icons.Filled.Subtitles,
-            title = "Voiceover & SRT Studio",
-            desc = "Real speech synthesis (Bengali & English), audio transcription, and .SRT import/export."
-          )
-          AuthFeatureItem(
-            icon = Icons.Filled.CloudDone,
-            title = "Cloud Project Sync & Version History",
-            desc = "Automatic Firestore backup, snapshots, and verified license permissions per Google account."
-          )
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(
+              modifier = Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(MotionLabElevated)
+                .padding(5.dp),
+              contentAlignment = Alignment.Center
+            ) {
+              Image(
+                painter = painterResource(id = R.drawable.ic_motionlab_logo),
+                contentDescription = "MOTIONLAB AI",
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Fit
+              )
+            }
+            Text(
+              text = if (request.isIncrementalScopeOnly) "Additional Google Permission" else "Connect Google Account",
+              color = MotionLabTextMain,
+              fontWeight = FontWeight.Bold,
+              fontSize = 15.sp
+            )
+          }
+          IconButton(
+            onClick = { if (!session.isSigningIn) onCancel() },
+            modifier = Modifier
+              .size(36.dp)
+              .testTag("shared_google_auth_close")
+          ) {
+            Icon(Icons.Filled.Close, contentDescription = "Cancel", tint = MotionLabTextSecondary)
+          }
         }
-      }
 
-      Spacer(modifier = Modifier.height(24.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
-      if (errorMessage != null) {
+        // Feature context badge
         Surface(
           shape = RoundedCornerShape(12.dp),
-          color = MotionLabError.copy(alpha = 0.14f),
+          color = MotionLabElevated,
           modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, MotionLabError.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+            .border(1.dp, MotionLabBorder, RoundedCornerShape(12.dp))
         ) {
-          Text(
-            text = errorMessage ?: "",
-            color = MotionLabError,
-            fontSize = 12.sp,
-            modifier = Modifier.padding(12.dp),
-            textAlign = TextAlign.Center
-          )
-        }
-        Spacer(modifier = Modifier.height(14.dp))
-      }
-
-      Button(
-        onClick = {
-          errorMessage = null
-          isSigningIn = true
-          onGoogleSignInClicked(
-            context = context,
-            credentialManager = credentialManager,
-            onAuthSuccess = {
-              isSigningIn = false
-              onAuthSuccess()
-            },
-            onAuthError = { msg ->
-              isSigningIn = false
-              errorMessage = msg
-            },
-            scope = scope,
-            onAuthCancelled = {
-              isSigningIn = false
+          Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+              Icon(
+                imageVector = if (request.isIncrementalScopeOnly) Icons.Filled.VerifiedUser else Icons.Filled.CloudDone,
+                contentDescription = null,
+                tint = MotionLabAccent,
+                modifier = Modifier.size(16.dp)
+              )
+              Text(
+                text = request.featureName,
+                color = MotionLabAccent,
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.sp
+              )
             }
-          )
-        },
-        enabled = !isSigningIn && !isCheckingAuto,
-        modifier = Modifier
-          .fillMaxWidth()
-          .height(54.dp)
-          .testTag("google_sign_in_button"),
-        shape = RoundedCornerShape(16.dp),
-        colors = ButtonDefaults.buttonColors(
-          containerColor = MotionLabPrimary,
-          contentColor = Color.White
-        )
-      ) {
-        if (isSigningIn || isCheckingAuto) {
-          CircularProgressIndicator(
-            modifier = Modifier.size(22.dp),
-            color = Color.White,
-            strokeWidth = 2.5.dp
-          )
-          Spacer(modifier = Modifier.width(10.dp))
-          Text(
-            text = if (isCheckingAuto) "Checking session..." else "Signing in...",
-            fontWeight = FontWeight.Bold,
-            fontSize = 15.sp
-          )
+            Text(
+              text = request.reason,
+              color = MotionLabTextSecondary,
+              fontSize = 12.sp,
+              lineHeight = 16.sp
+            )
+            if (request.isIncrementalScopeOnly && session.email.isNotBlank()) {
+              Spacer(modifier = Modifier.height(4.dp))
+              Text(
+                text = "Signed in as ${session.email} • Scope: ${request.requiredScope.label}",
+                color = MotionLabTextMain,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold
+              )
+            } else {
+              Spacer(modifier = Modifier.height(4.dp))
+              Text(
+                text = "Sign in once to unlock all Google-connected features across MOTIONLAB AI. Local editing and API-key providers remain independent.",
+                color = MotionLabTextMuted,
+                fontSize = 11.sp,
+                lineHeight = 15.sp
+              )
+            }
+          }
+        }
+
+        if (!session.authError.isNullOrBlank()) {
+          Spacer(modifier = Modifier.height(12.dp))
+          Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = MotionLabError.copy(alpha = 0.14f),
+            modifier = Modifier
+              .fillMaxWidth()
+              .border(1.dp, MotionLabError.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
+          ) {
+            Text(
+              text = session.authError,
+              color = MotionLabError,
+              fontSize = 11.sp,
+              modifier = Modifier.padding(10.dp),
+              textAlign = TextAlign.Center
+            )
+          }
+        }
+
+        Spacer(modifier = Modifier.height(18.dp))
+
+        if (request.isIncrementalScopeOnly) {
+          Button(
+            onClick = onApproveIncrementalScope,
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(48.dp)
+              .testTag("shared_google_approve_scope_button"),
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = MotionLabPrimary, contentColor = Color.White)
+          ) {
+            Icon(Icons.Filled.VerifiedUser, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Allow ${request.requiredScope.label}", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+          }
         } else {
-          Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
-          Spacer(modifier = Modifier.width(10.dp))
-          Text(
-            text = "Continue with Google",
-            fontWeight = FontWeight.Bold,
-            fontSize = 15.sp
-          )
+          Button(
+            onClick = { onSignInClicked(context, credentialManager, scope) },
+            enabled = !session.isSigningIn,
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(50.dp)
+              .testTag("google_sign_in_button"),
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = MotionLabPrimary, contentColor = Color.White)
+          ) {
+            if (session.isSigningIn) {
+              CircularProgressIndicator(
+                modifier = Modifier.size(20.dp),
+                color = Color.White,
+                strokeWidth = 2.dp
+              )
+              Spacer(modifier = Modifier.width(10.dp))
+              Text("Connecting Google...", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            } else {
+              Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(10.dp))
+              Text("Continue with Google", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            }
+          }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        TextButton(
+          onClick = onCancel,
+          enabled = !session.isSigningIn,
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("shared_google_auth_cancel")
+        ) {
+          Text("Not Now (Stay Offline / Local)", color = MotionLabTextSecondary, fontSize = 12.sp)
         }
       }
-
-      Spacer(modifier = Modifier.height(10.dp))
-
-      Text(
-        text = "Your projects, assets metadata, and version snapshots are securely scoped to your Google account.",
-        color = MotionLabTextMuted,
-        fontSize = 11.sp,
-        textAlign = TextAlign.Center,
-        lineHeight = 16.sp
-      )
-    }
-  }
-}
-
-@Composable
-private fun AuthFeatureItem(
-  icon: ImageVector,
-  title: String,
-  desc: String
-) {
-  Row(verticalAlignment = Alignment.Top) {
-    Box(
-      modifier = Modifier
-        .size(34.dp)
-        .clip(RoundedCornerShape(10.dp))
-        .background(MotionLabElevated),
-      contentAlignment = Alignment.Center
-    ) {
-      Icon(icon, contentDescription = null, tint = MotionLabAccent, modifier = Modifier.size(18.dp))
-    }
-    Spacer(modifier = Modifier.width(12.dp))
-    Column {
-      Text(title, color = MotionLabTextMain, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-      Text(desc, color = MotionLabTextSecondary, fontSize = 11.sp, lineHeight = 15.sp)
     }
   }
 }

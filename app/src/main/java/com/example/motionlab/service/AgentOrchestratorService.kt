@@ -356,11 +356,7 @@ class AgentOrchestratorService(
       var cursor = 0L
 
       currentState.draftScenes.forEachIndexed { idx, sc ->
-        val drawableRes = when (sc.visualTheme.uppercase()) {
-          "CYBERPUNK" -> R.drawable.sample_cyberpunk
-          "SUNSET" -> R.drawable.sample_sunset
-          else -> R.drawable.sample_scenic_mountain
-        }
+        val drawableRes = 0
         val durMs = sc.durationSec.coerceIn(3, 20) * 1000L
         clips.add(
           VideoClip(
@@ -401,7 +397,7 @@ class AgentOrchestratorService(
         cursor += durMs
       }
 
-      val coverRes = clips.firstOrNull()?.thumbnailRes ?: R.drawable.sample_scenic_mountain
+      val coverRes = clips.firstOrNull()?.thumbnailRes ?: 0
       val assembled = MotionLabProject(
         id = "proj_orch_${System.currentTimeMillis()}",
         title = currentState.draftScriptTitle.ifBlank { "Orchestrated Production" }.take(140),

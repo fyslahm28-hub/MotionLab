@@ -6,10 +6,13 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.motionlab.data.DeveloperFirestoreRepository
 import com.example.motionlab.data.FirestoreRepository
+import com.example.motionlab.firebase.GoogleOAuthScope
+import com.example.motionlab.firebase.SharedGoogleAuthManager
 import com.example.motionlab.model.*
 import com.example.motionlab.service.*
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -37,7 +40,8 @@ class DeveloperViewModel(
   val orchestrator: AgentOrchestratorService,
   val codeBridge: CodeBridgeService,
   val qualityInspector: QualityInspectorService,
-  val audioPlayer: AudioPlaybackEngine
+  val audioPlayer: AudioPlaybackEngine,
+  val googleAuthManager: SharedGoogleAuthManager
 ) : ViewModel() {
 
   // ------------------------------------------------------------------
@@ -49,7 +53,7 @@ class DeveloperViewModel(
   private val _voiceProviders = MutableStateFlow(defaultVoiceProviders())
   val voiceProviders: StateFlow<List<VoiceProviderConfig>> = _voiceProviders.asStateFlow()
 
-  private val _externalAgents = MutableStateFlow(defaultExternalAgents())
+  private val _externalAgents = MutableStateFlow<List<ExternalConnectedAgent>>(emptyList())
   val externalAgents: StateFlow<List<ExternalConnectedAgent>> = _externalAgents.asStateFlow()
 
   private val _internalAgents = MutableStateFlow(defaultInternalAgents())
@@ -99,7 +103,7 @@ class DeveloperViewModel(
   private val _orchestratorState = MutableStateFlow(OrchestratorRunState())
   val orchestratorState: StateFlow<OrchestratorRunState> = _orchestratorState.asStateFlow()
 
-  private val _devCodeBaseline = MutableStateFlow(codeBridge.getSampleRemotionCode())
+  private val _devCodeBaseline = MutableStateFlow("")
   val devCodeBaseline: StateFlow<String> = _devCodeBaseline.asStateFlow()
 
   private val _devConsoleLogs = MutableStateFlow<List<String>>(
@@ -110,15 +114,53 @@ class DeveloperViewModel(
   private val _statusBanner = MutableStateFlow<String?>(null)
   val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
 
+  private var workspaceObserverJob: Job? = null
+
   init {
     refreshVaultEntries()
+    if (devRepo.isAuthenticated()) {
+      observeDeveloperWorkspace()
+    }
+  }
+
+  fun onGoogleSessionConnected() {
+    if (!devRepo.isAuthenticated()) return
     observeDeveloperWorkspace()
   }
 
+  fun onGoogleSessionDisconnected() {
+    workspaceObserverJob?.cancel()
+    workspaceObserverJob = null
+  }
+
+  /**
+   * Explicitly sync non-secret Developer Mode metadata (providers, agents, MCP configs)
+   * to Firestore using the single shared Google session. Raw API keys remain encrypted on-device.
+   */
+  fun syncDeveloperWorkspaceToCloud() {
+    googleAuthManager.requestAuthIfNeeded(
+      featureName = "Developer Workspace Cloud Sync",
+      reason = "Connect Google once to sync your non-secret provider, agent, and MCP configurations across devices. API keys stay encrypted locally.",
+      requiredScope = GoogleOAuthScope.CLOUD_SYNC
+    ) {
+      viewModelScope.launch {
+        _aiProviders.value.forEach { devRepo.saveAiProvider(it) }
+        _voiceProviders.value.forEach { devRepo.saveVoiceProvider(it) }
+        _externalAgents.value.forEach { devRepo.saveExternalAgent(it) }
+        _internalAgents.value.forEach { devRepo.saveInternalAgent(it) }
+        _mcpServers.value.forEach { devRepo.saveMcpServer(it) }
+        showBanner("Developer workspace synced to Google Cloud (API keys remain local-only).")
+      }
+    }
+  }
+
   private fun observeDeveloperWorkspace() {
-    viewModelScope.launch {
+    if (!devRepo.isAuthenticated()) return
+    workspaceObserverJob?.cancel()
+    workspaceObserverJob = viewModelScope.launch {
       devRepo.observeWorkspace()
         .catch { err ->
+          if (!devRepo.isAuthenticated()) return@catch
           val fsErr = generateSequence(err) { it.cause }
             .filterIsInstance<FirebaseFirestoreException>()
             .firstOrNull()
@@ -1105,33 +1147,6 @@ class DeveloperViewModel(
       outputFormat = "wav",
       connectionStatus = ConnectionStatus.CONNECTED,
       quotaSummary = "Free • Always available offline WAV synthesis"
-    )
-  )
-
-  private fun defaultExternalAgents(): List<ExternalConnectedAgent> = listOf(
-    ExternalConnectedAgent(
-      id = "ext_agent_gemini",
-      name = "Gemini Director",
-      subtitle = GeminiAiService.MODEL_NAME,
-      providerId = "prov_firebase_gemini",
-      modelId = GeminiAiService.MODEL_NAME,
-      defaultTask = "Script & Storyboard"
-    ),
-    ExternalConnectedAgent(
-      id = "ext_agent_claude",
-      name = "Claude",
-      subtitle = "claude-sonnet-4-20250514",
-      providerId = "prov_anthropic",
-      modelId = "claude-sonnet-4-20250514",
-      defaultTask = "Code & Remotion"
-    ),
-    ExternalConnectedAgent(
-      id = "ext_agent_openai",
-      name = "OpenAI",
-      subtitle = "gpt-4o-mini",
-      providerId = "prov_openai",
-      modelId = "gpt-4o-mini",
-      defaultTask = "Creative Script"
     )
   )
 

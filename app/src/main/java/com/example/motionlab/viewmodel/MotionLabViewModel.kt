@@ -4,10 +4,10 @@ import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.R
 import com.example.motionlab.data.FirestoreRepository
 import com.example.motionlab.engine.ProjectEngine
-import com.example.motionlab.engine.SampleData
+import com.example.motionlab.firebase.GoogleOAuthScope
+import com.example.motionlab.firebase.SharedGoogleAuthManager
 import com.example.motionlab.model.*
 import com.example.motionlab.service.*
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -72,10 +72,11 @@ class MotionLabViewModel(
   val codeBridge: CodeBridgeService,
   val qualityInspector: QualityInspectorService,
   val exportRenderer: ExportRenderService,
-  val licenseService: LicenseService
+  val licenseService: LicenseService,
+  val googleAuthManager: SharedGoogleAuthManager
 ) : ViewModel() {
 
-  private val projectEngine = ProjectEngine(SampleData.sampleMountainProject)
+  private val projectEngine = ProjectEngine(MotionLabProject.createEmpty())
 
   // --- Navigation & Editor Chrome ---
   private val _currentScreen = MutableStateFlow(ScreenDestination.HOME)
@@ -153,9 +154,7 @@ class MotionLabViewModel(
   private val _isProductionPaused = MutableStateFlow(false)
   val isProductionPaused: StateFlow<Boolean> = _isProductionPaused.asStateFlow()
 
-  private val _codeBridgeState = MutableStateFlow(
-    CodeCompositionState(rawCode = codeBridge.getSampleRemotionCode())
-  )
+  private val _codeBridgeState = MutableStateFlow(CodeCompositionState(rawCode = ""))
   val codeBridgeState: StateFlow<CodeCompositionState> = _codeBridgeState.asStateFlow()
 
   private val _isAudioStudioBusy = MutableStateFlow(false)
@@ -172,6 +171,7 @@ class MotionLabViewModel(
 
   private var playbackJob: Job? = null
   private var autoSaveJob: Job? = null
+  private var realtimeObserversJob: Job? = null
   private var versionsListenerJob: Job? = null
   private var adminListenersJob: Job? = null
   private var productionCoroutineJob: Job? = null
@@ -180,11 +180,43 @@ class MotionLabViewModel(
 
   init {
     startPlaybackTicker()
+    if (repository.isAuthenticated()) {
+      bootstrapUserAndStreams()
+    }
+  }
+
+  /**
+   * Called automatically when the shared one-time Google session connects.
+   * Starts Firestore cloud sync without losing any local editor state.
+   */
+  fun onGoogleSessionConnected() {
+    if (!repository.isAuthenticated()) return
+    _firestoreError.value = null
     bootstrapUserAndStreams()
   }
 
+  /**
+   * Called before signing out / disconnecting Google Account in Settings.
+   * Stops all Firestore listeners cleanly while keeping local editing usable.
+   */
+  fun onGoogleSessionDisconnected() {
+    autoSaveJob?.cancel()
+    realtimeObserversJob?.cancel()
+    versionsListenerJob?.cancel()
+    adminListenersJob?.cancel()
+    hasSeededInitialProject = false
+    _firestoreError.value = null
+    _licenseState.value = LicenseState()
+    _managedLicenses.value = emptyList()
+    _auditLogs.value = emptyList()
+    _projectVersions.value = emptyList()
+    _projects.value = if (_activeProject.value.hasContent) listOf(_activeProject.value) else emptyList()
+  }
+
   private fun bootstrapUserAndStreams() {
-    viewModelScope.launch {
+    if (!repository.isAuthenticated()) return
+    realtimeObserversJob?.cancel()
+    realtimeObserversJob = viewModelScope.launch {
       val profileRes = repository.ensureUserProfile()
       if (profileRes.isSuccess) {
         val state = profileRes.getOrThrow()
@@ -198,9 +230,9 @@ class MotionLabViewModel(
     }
   }
 
-  private fun startRealtimeObservers() {
+  private fun kotlinx.coroutines.CoroutineScope.startRealtimeObservers() {
     // 1. User Profile
-    viewModelScope.launch {
+    launch {
       repository.observeUserProfile()
         .catch { err -> handleStreamFailure("profile", err) }
         .collect { profile ->
@@ -213,7 +245,7 @@ class MotionLabViewModel(
     }
 
     // 2. Projects
-    viewModelScope.launch {
+    launch {
       repository.observeProjects()
         .catch { err -> handleStreamFailure("projects", err) }
         .collect { list ->
@@ -221,28 +253,21 @@ class MotionLabViewModel(
           if (list.isNotEmpty() && !hasSeededInitialProject) {
             hasSeededInitialProject = true
             loadProjectIntoEditor(list.first(), navigate = false)
-          } else if (list.isEmpty() && !hasSeededInitialProject) {
+          } else if (list.isEmpty()) {
             hasSeededInitialProject = true
-            val starter = SampleData.sampleMountainProject.copy(
-              id = "proj_${System.currentTimeMillis()}",
-              createdAt = System.currentTimeMillis(),
-              updatedAt = System.currentTimeMillis()
-            )
-            loadProjectIntoEditor(starter, navigate = false)
-            saveActiveProjectToCloud(forceCreate = true)
           }
         }
     }
 
     // 3. Assets
-    viewModelScope.launch {
+    launch {
       repository.observeAssets()
         .catch { err -> handleStreamFailure("assets", err) }
         .collect { _assets.value = it }
     }
 
     // 4. Exports
-    viewModelScope.launch {
+    launch {
       repository.observeExports()
         .catch { err -> handleStreamFailure("exports", err) }
         .collect { _exports.value = it }
@@ -250,6 +275,7 @@ class MotionLabViewModel(
   }
 
   private fun startAdminOrScopedAuditStream(isAdmin: Boolean) {
+    if (!repository.isAuthenticated()) return
     adminListenersJob?.cancel()
     adminListenersJob = viewModelScope.launch {
       launch {
@@ -271,6 +297,10 @@ class MotionLabViewModel(
 
   private fun observeVersionsFor(projectId: String) {
     versionsListenerJob?.cancel()
+    if (!repository.isAuthenticated()) {
+      _projectVersions.value = emptyList()
+      return
+    }
     versionsListenerJob = viewModelScope.launch {
       repository.observeProjectVersions(projectId)
         .catch { err -> handleStreamFailure("versions", err) }
@@ -279,6 +309,7 @@ class MotionLabViewModel(
   }
 
   private fun handleStreamFailure(label: String, error: Throwable) {
+    if (!repository.isAuthenticated()) return
     val firestoreError = generateSequence(error) { it.cause }
       .filterIsInstance<FirebaseFirestoreException>()
       .firstOrNull()
@@ -382,31 +413,20 @@ class MotionLabViewModel(
     }
   }
 
-  fun createNewBlankProject(title: String = "New MotionLab Project", aspect: AspectRatio = AspectRatio.RATIO_16_9) {
-    val newProj = MotionLabProject(
+  fun createNewBlankProject(title: String = "Untitled Project", aspect: AspectRatio = AspectRatio.RATIO_16_9) {
+    val newProj = MotionLabProject.createEmpty(
       id = "proj_${System.currentTimeMillis()}",
       title = title.ifBlank { "Untitled Project" }.take(140),
-      description = "Created on Android in MOTIONLAB AI Studio",
-      aspectRatio = aspect,
-      resolution = ExportResolution.RES_1080P,
-      fps = 30,
-      durationMs = 5000L,
-      videoClips = listOf(
-        VideoClip(
-          id = "clip_${UUID.randomUUID().toString().take(6)}",
-          name = "Starter Scene",
-          thumbnailRes = R.drawable.sample_scenic_mountain,
-          durationMs = 5000L
-        )
-      ),
-      coverDrawableRes = R.drawable.sample_scenic_mountain,
-      coverResName = "sample_scenic_mountain",
-      createdAt = System.currentTimeMillis(),
-      updatedAt = System.currentTimeMillis()
+      description = "",
+      aspectRatio = aspect
     )
     loadProjectIntoEditor(newProj, navigate = true)
+    upsertLocalProjectList(newProj)
     saveActiveProjectToCloud(forceCreate = true)
-    showSnackbar("Created '${newProj.title}' & synced to Firestore")
+    showSnackbar(
+      if (repository.isAuthenticated()) "Created '${newProj.title}' & synced to cloud"
+      else "Created '${newProj.title}' locally"
+    )
   }
 
   fun createProjectFromTemplate(template: MotionLabProject) {
@@ -417,8 +437,12 @@ class MotionLabViewModel(
       updatedAt = System.currentTimeMillis()
     )
     loadProjectIntoEditor(cloned, navigate = true)
+    upsertLocalProjectList(cloned)
     saveActiveProjectToCloud(forceCreate = true)
-    showSnackbar("Template '${template.title}' cloned to your cloud workspace")
+    showSnackbar(
+      if (repository.isAuthenticated()) "Template '${template.title}' cloned to your cloud workspace"
+      else "Template '${template.title}' opened locally"
+    )
   }
 
   fun duplicateProject(project: MotionLabProject) {
@@ -428,6 +452,11 @@ class MotionLabViewModel(
       createdAt = System.currentTimeMillis(),
       updatedAt = System.currentTimeMillis()
     )
+    upsertLocalProjectList(copy)
+    if (!repository.isAuthenticated()) {
+      showSnackbar("Duplicated '${project.title}' locally")
+      return
+    }
     viewModelScope.launch {
       val res = repository.saveProject(copy, forceCreate = true)
       if (res.isSuccess) showSnackbar("Duplicated '${project.title}'")
@@ -441,10 +470,14 @@ class MotionLabViewModel(
     if (project.id == _activeProject.value.id) {
       applyEngineEdit { renameProject(clean) }
     } else {
-      viewModelScope.launch {
-        repository.saveProject(project.copy(title = clean, updatedAt = System.currentTimeMillis()))
-        showSnackbar("Renamed project to '$clean'")
+      val updated = project.copy(title = clean, updatedAt = System.currentTimeMillis())
+      upsertLocalProjectList(updated)
+      if (repository.isAuthenticated()) {
+        viewModelScope.launch {
+          repository.saveProject(updated)
+        }
       }
+      showSnackbar("Renamed project to '$clean'")
     }
   }
 
@@ -453,14 +486,20 @@ class MotionLabViewModel(
     if (project.id == _activeProject.value.id) {
       applyEngineEdit { toggleArchive() }
     } else {
-      viewModelScope.launch {
-        repository.saveProject(next)
-        showSnackbar(if (next.isArchived) "Archived '${project.title}'" else "Restored '${project.title}'")
+      upsertLocalProjectList(next)
+      if (repository.isAuthenticated()) {
+        viewModelScope.launch { repository.saveProject(next) }
       }
+      showSnackbar(if (next.isArchived) "Archived '${project.title}'" else "Restored '${project.title}'")
     }
   }
 
   fun deleteProject(projectId: String) {
+    _projects.value = _projects.value.filterNot { it.id == projectId }
+    if (!repository.isAuthenticated()) {
+      showSnackbar("Removed local project")
+      return
+    }
     viewModelScope.launch {
       val res = repository.deleteProject(projectId)
       if (res.isSuccess) {
@@ -471,16 +510,49 @@ class MotionLabViewModel(
     }
   }
 
+  /**
+   * On-demand Google-gated Cloud Sync:
+   * Checks the shared Google session first; prompts Sign-In ONLY if not yet connected.
+   */
+  fun syncActiveProjectToCloudWithAuth() {
+    googleAuthManager.requestAuthIfNeeded(
+      featureName = "Cloud Project Sync",
+      reason = "Connect Google once to back up your MOTIONLAB AI projects and sync across devices.",
+      requiredScope = GoogleOAuthScope.CLOUD_SYNC
+    ) {
+      saveActiveProjectToCloud(forceCreate = true, showSuccessToast = true)
+    }
+  }
+
+  /**
+   * On-demand incremental Google Drive Backup scope check:
+   * Reuses the existing Google session without repeating full sign-in.
+   */
+  fun requestGoogleDriveBackupScope(onAuthorized: () -> Unit) {
+    googleAuthManager.requestAuthIfNeeded(
+      featureName = "Google Drive Backup",
+      reason = "Allow Google Drive file access to back up or import MOTIONLAB project packages.",
+      requiredScope = GoogleOAuthScope.GOOGLE_DRIVE_BACKUP,
+      onAuthorized = onAuthorized
+    )
+  }
+
   fun saveVersionSnapshot(description: String) {
-    val proj = _activeProject.value
-    val nextNum = (proj.versionCount + 1).coerceAtLeast(1)
-    viewModelScope.launch {
-      val snapRes = repository.createProjectVersionSnapshot(proj, nextNum, description)
-      if (snapRes.isSuccess) {
-        applyEngineEdit { applyExternalMutation(currentProject.copy(versionCount = nextNum)) }
-        showSnackbar("Saved Version v$nextNum to Firestore")
-      } else {
-        showSnackbar("Version save failed: ${snapRes.exceptionOrNull()?.localizedMessage}")
+    googleAuthManager.requestAuthIfNeeded(
+      featureName = "Cloud Version History",
+      reason = "Connect your Google account once to store immutable project snapshots in the cloud.",
+      requiredScope = GoogleOAuthScope.CLOUD_SYNC
+    ) {
+      val proj = _activeProject.value
+      val nextNum = (proj.versionCount + 1).coerceAtLeast(1)
+      viewModelScope.launch {
+        val snapRes = repository.createProjectVersionSnapshot(proj, nextNum, description)
+        if (snapRes.isSuccess) {
+          applyEngineEdit { applyExternalMutation(currentProject.copy(versionCount = nextNum)) }
+          showSnackbar("Saved Version v$nextNum to Cloud")
+        } else {
+          showSnackbar("Version save failed: ${snapRes.exceptionOrNull()?.localizedMessage}")
+        }
       }
     }
   }
@@ -490,9 +562,17 @@ class MotionLabViewModel(
     showSnackbar("Restored snapshot v${version.versionNumber}: ${version.description}")
   }
 
+  private fun upsertLocalProjectList(project: MotionLabProject) {
+    val cur = _projects.value.toMutableList()
+    val idx = cur.indexOfFirst { it.id == project.id }
+    if (idx >= 0) cur[idx] = project else cur.add(0, project)
+    _projects.value = cur
+  }
+
   private fun applyEngineEdit(block: ProjectEngine.() -> MotionLabProject) {
     val updated = projectEngine.block()
     _activeProject.value = updated
+    upsertLocalProjectList(updated)
     if (_selectedClipId.value == null || updated.videoClips.none { it.id == _selectedClipId.value }) {
       _selectedClipId.value = updated.videoClips.firstOrNull()?.id
     }
@@ -506,6 +586,7 @@ class MotionLabViewModel(
   }
 
   private fun scheduleAutoSave() {
+    if (!repository.isAuthenticated()) return
     autoSaveJob?.cancel()
     autoSaveJob = viewModelScope.launch {
       delay(900L)
@@ -513,7 +594,8 @@ class MotionLabViewModel(
     }
   }
 
-  fun saveActiveProjectToCloud(forceCreate: Boolean = false) {
+  fun saveActiveProjectToCloud(forceCreate: Boolean = false, showSuccessToast: Boolean = false) {
+    if (!repository.isAuthenticated()) return
     val proj = _activeProject.value
     viewModelScope.launch {
       _isSavingProject.value = true
@@ -521,6 +603,8 @@ class MotionLabViewModel(
       _isSavingProject.value = false
       if (res.isFailure) {
         _firestoreError.value = "Autosave error: ${res.exceptionOrNull()?.localizedMessage}"
+      } else if (showSuccessToast) {
+        showSnackbar("Synced '${proj.title}' to Google Cloud")
       }
     }
   }
@@ -707,7 +791,7 @@ class MotionLabViewModel(
           val clip = VideoClip(
             id = "clip_${UUID.randomUUID().toString().take(8)}",
             name = imported.displayName.substringBeforeLast('.').take(28),
-            thumbnailRes = R.drawable.sample_scenic_mountain,
+            thumbnailRes = 0,
             mediaUri = imported.file.absolutePath,
             mediaType = if (imported.isVideo) MediaType.VIDEO else MediaType.IMAGE,
             durationMs = imported.durationMs,
@@ -1063,11 +1147,7 @@ class MotionLabViewModel(
   }
 
   fun loadCodeBridgeSample(framework: CodeFramework) {
-    val sample = when (framework) {
-      CodeFramework.MOVIEPY_PYTHON -> codeBridge.getSampleMoviePyCode()
-      else -> codeBridge.getSampleRemotionCode()
-    }
-    _codeBridgeState.value = CodeCompositionState(framework = framework, rawCode = sample)
+    _codeBridgeState.value = _codeBridgeState.value.copy(framework = framework)
   }
 
   fun compileCodeBridgeComposition() {
@@ -1231,12 +1311,18 @@ class MotionLabViewModel(
   // Real Firestore License & Admin Controls
   // ------------------------------------------------------------------
   fun redeemLicenseKey(code: String) {
-    viewModelScope.launch {
-      val res = repository.redeemLicenseKey(code)
-      if (res.isSuccess) {
-        showSnackbar("License activated! Tier upgraded to ${res.getOrThrow().displayName}")
-      } else {
-        showSnackbar(res.exceptionOrNull()?.localizedMessage ?: "License activation failed.")
+    googleAuthManager.requestAuthIfNeeded(
+      featureName = "License Key Verification",
+      reason = "Connect your Google account once to bind and verify license keys against your account.",
+      requiredScope = GoogleOAuthScope.CLOUD_SYNC
+    ) {
+      viewModelScope.launch {
+        val res = repository.redeemLicenseKey(code)
+        if (res.isSuccess) {
+          showSnackbar("License activated! Tier upgraded to ${res.getOrThrow().displayName}")
+        } else {
+          showSnackbar(res.exceptionOrNull()?.localizedMessage ?: "License activation failed.")
+        }
       }
     }
   }
@@ -1248,23 +1334,35 @@ class MotionLabViewModel(
     exportMonthlyLimit: Int,
     expiryDate: String
   ) {
-    viewModelScope.launch {
-      val perms = when (tier) {
-        LicenseTier.FREE -> setOf(FeaturePermission.AI_VIDEO_CREATION, FeaturePermission.SRT_STUDIO)
-        LicenseTier.PRO_CREATOR -> FeaturePermission.entries.toSet()
-        LicenseTier.STUDIO_ENTERPRISE -> FeaturePermission.entries.toSet()
+    googleAuthManager.requestAuthIfNeeded(
+      featureName = "Admin License Issuer",
+      reason = "Verify your administrator Google account before issuing licenses.",
+      requiredScope = GoogleOAuthScope.CLOUD_SYNC
+    ) {
+      viewModelScope.launch {
+        val perms = when (tier) {
+          LicenseTier.FREE -> setOf(FeaturePermission.AI_VIDEO_CREATION, FeaturePermission.SRT_STUDIO)
+          LicenseTier.PRO_CREATOR -> FeaturePermission.entries.toSet()
+          LicenseTier.STUDIO_ENTERPRISE -> FeaturePermission.entries.toSet()
+        }
+        val res = repository.createManagedLicense(code, tier, maxDevices, exportMonthlyLimit, expiryDate, perms)
+        if (res.isSuccess) showSnackbar("Issued license key '${res.getOrThrow()}' in Firestore")
+        else showSnackbar("Failed to create license: ${res.exceptionOrNull()?.localizedMessage}")
       }
-      val res = repository.createManagedLicense(code, tier, maxDevices, exportMonthlyLimit, expiryDate, perms)
-      if (res.isSuccess) showSnackbar("Issued license key '${res.getOrThrow()}' in Firestore")
-      else showSnackbar("Failed to create license: ${res.exceptionOrNull()?.localizedMessage}")
     }
   }
 
   fun adminToggleLicense(code: String, active: Boolean) {
-    viewModelScope.launch {
-      val res = repository.toggleLicenseActive(code, active)
-      if (res.isSuccess) showSnackbar("License $code ${if (active) "activated" else "revoked"}")
-      else showSnackbar("Failed: ${res.exceptionOrNull()?.localizedMessage}")
+    googleAuthManager.requestAuthIfNeeded(
+      featureName = "Admin License Control",
+      reason = "Verify your administrator Google account to update license status.",
+      requiredScope = GoogleOAuthScope.CLOUD_SYNC
+    ) {
+      viewModelScope.launch {
+        val res = repository.toggleLicenseActive(code, active)
+        if (res.isSuccess) showSnackbar("License $code ${if (active) "activated" else "revoked"}")
+        else showSnackbar("Failed: ${res.exceptionOrNull()?.localizedMessage}")
+      }
     }
   }
 
@@ -1353,10 +1451,7 @@ class MotionLabViewModel(
 
   fun prepareForSignOut() {
     _isPlaying.value = false
-    playbackJob?.cancel()
-    autoSaveJob?.cancel()
-    versionsListenerJob?.cancel()
-    adminListenersJob?.cancel()
+    onGoogleSessionDisconnected()
     productionCoroutineJob?.cancel()
     exportCoroutineJob?.cancel()
     audioPlayer.stopAll()

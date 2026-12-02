@@ -129,11 +129,7 @@ class CodeBridgeService(
       }
 
       sceneList.forEachIndexed { idx, sc ->
-        val resId = when (sc.visualTheme.uppercase()) {
-          "SUNSET" -> R.drawable.sample_sunset
-          "MOUNTAIN" -> R.drawable.sample_scenic_mountain
-          else -> R.drawable.sample_cyberpunk
-        }
+        val resId = 0
         val durMs = sc.durationSec.coerceIn(2, 30) * 1000L
         clips.add(
           VideoClip(
@@ -174,7 +170,7 @@ class CodeBridgeService(
         cursor += durMs
       }
 
-      val cover = clips.firstOrNull()?.thumbnailRes ?: R.drawable.sample_cyberpunk
+      val cover = clips.firstOrNull()?.thumbnailRes ?: 0
       val project = MotionLabProject(
         id = "proj_code_${System.currentTimeMillis()}",
         title = analysis.title,

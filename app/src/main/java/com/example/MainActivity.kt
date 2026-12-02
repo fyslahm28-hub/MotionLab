@@ -30,17 +30,14 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.motionlab.data.DeveloperFirestoreRepository
 import com.example.motionlab.data.FirestoreRepository
+import com.example.motionlab.firebase.SharedGoogleAuthManager
 import com.example.motionlab.firebase.configureAppCheck
-import com.example.motionlab.firebase.signOutFromMotionLab
 import com.example.motionlab.service.*
 import com.example.motionlab.ui.screens.*
 import com.example.motionlab.ui.theme.*
 import com.example.motionlab.viewmodel.DeveloperViewModel
 import com.example.motionlab.viewmodel.MotionLabViewModel
 import com.example.motionlab.viewmodel.ScreenDestination
-import com.google.firebase.Firebase
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
 
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -60,34 +57,10 @@ class MainActivity : ComponentActivity() {
   }
 }
 
-@Composable
-fun MotionLabRootApp() {
-  var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
-
-  DisposableEffect(Unit) {
-    val listener = FirebaseAuth.AuthStateListener { auth ->
-      currentUser = auth.currentUser
-    }
-    Firebase.auth.addAuthStateListener(listener)
-    onDispose { Firebase.auth.removeAuthStateListener(listener) }
-  }
-
-  val user = currentUser
-  if (user == null) {
-    AuthScreen(
-      onAuthSuccess = { currentUser = Firebase.auth.currentUser }
-    )
-  } else {
-    val uid = user.uid
-    key(uid) {
-      AuthenticatedMotionLabWorkspace(currentUserId = uid)
-    }
-  }
-}
-
 private data class SharedMotionLabServices(
   val repo: FirestoreRepository,
   val devRepo: DeveloperFirestoreRepository,
+  val googleAuthManager: SharedGoogleAuthManager,
   val gemini: GeminiAiService,
   val tts: RealTtsEngine,
   val audioPlayer: AudioPlaybackEngine,
@@ -101,16 +74,22 @@ private data class SharedMotionLabServices(
   val orchestrator: AgentOrchestratorService
 )
 
+/**
+ * Launches directly into the MOTIONLAB AI workspace (never shows Google Login at startup or Home).
+ * Google Sign-In is triggered strictly on demand through [SharedGoogleAuthManager] when the user
+ * accesses a Google-dependent feature, then reused across the entire app until disconnected.
+ */
 @Composable
-private fun AuthenticatedMotionLabWorkspace(currentUserId: String) {
+fun MotionLabRootApp() {
   val context = LocalContext.current
   val appContext = context.applicationContext
   val scope = rememberCoroutineScope()
   val credentialManager = remember(context) { CredentialManager.create(context) }
 
-  val services = remember(currentUserId) {
+  val services = remember(appContext) {
     val repo = FirestoreRepository(appContext)
     val devRepo = DeveloperFirestoreRepository(appContext)
+    val googleAuthManager = SharedGoogleAuthManager(appContext)
     val gemini = GeminiAiService()
     val tts = RealTtsEngine(appContext)
     val audioPlayer = AudioPlaybackEngine()
@@ -125,6 +104,7 @@ private fun AuthenticatedMotionLabWorkspace(currentUserId: String) {
     SharedMotionLabServices(
       repo = repo,
       devRepo = devRepo,
+      googleAuthManager = googleAuthManager,
       gemini = gemini,
       tts = tts,
       audioPlayer = audioPlayer,
@@ -139,8 +119,12 @@ private fun AuthenticatedMotionLabWorkspace(currentUserId: String) {
     )
   }
 
+  DisposableEffect(services) {
+    onDispose { services.googleAuthManager.dispose() }
+  }
+
   val viewModel: MotionLabViewModel = viewModel(
-    key = currentUserId,
+    key = "motionlab_shared_workspace",
     factory = viewModelFactory {
       initializer {
         MotionLabViewModel(
@@ -154,14 +138,15 @@ private fun AuthenticatedMotionLabWorkspace(currentUserId: String) {
           codeBridge = services.codeBridge,
           qualityInspector = services.quality,
           exportRenderer = ExportRenderService(services.renderer),
-          licenseService = LicenseService()
+          licenseService = LicenseService(),
+          googleAuthManager = services.googleAuthManager
         )
       }
     }
   )
 
   val devViewModel: DeveloperViewModel = viewModel(
-    key = "dev_$currentUserId",
+    key = "motionlab_shared_dev_workspace",
     factory = viewModelFactory {
       initializer {
         DeveloperViewModel(
@@ -175,17 +160,30 @@ private fun AuthenticatedMotionLabWorkspace(currentUserId: String) {
           orchestrator = services.orchestrator,
           codeBridge = services.codeBridge,
           qualityInspector = services.quality,
-          audioPlayer = services.audioPlayer
+          audioPlayer = services.audioPlayer,
+          googleAuthManager = services.googleAuthManager
         )
       }
     }
   )
 
+  val googleAuthSession by services.googleAuthManager.session.collectAsState()
   val currentScreen by viewModel.currentScreen.collectAsState()
   val snackbarMessage by viewModel.snackbarMessage.collectAsState()
   val devBanner by devViewModel.statusBanner.collectAsState()
   val firestoreError by viewModel.firestoreError.collectAsState()
   val snackbarHostState = remember { SnackbarHostState() }
+
+  // Automatically start/stop Firestore sync whenever the shared Google session connects/disconnects
+  LaunchedEffect(googleAuthSession.uid) {
+    if (!googleAuthSession.uid.isNullOrBlank()) {
+      viewModel.onGoogleSessionConnected()
+      devViewModel.onGoogleSessionConnected()
+    } else {
+      viewModel.onGoogleSessionDisconnected()
+      devViewModel.onGoogleSessionDisconnected()
+    }
+  }
 
   LaunchedEffect(snackbarMessage) {
     val msg = snackbarMessage
@@ -210,77 +208,104 @@ private fun AuthenticatedMotionLabWorkspace(currentUserId: String) {
     ScreenDestination.ADMIN_LICENSE
   )
 
-  Scaffold(
-    containerColor = MotionLabBackground,
-    contentWindowInsets = WindowInsets.safeDrawing,
-    snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-    bottomBar = {
-      if (showBottomNav) {
-        MotionLabBottomNavBar(
-          currentScreen = currentScreen,
-          onSelect = { viewModel.navigateTo(it) }
-        )
+  Box(modifier = Modifier.fillMaxSize()) {
+    Scaffold(
+      containerColor = MotionLabBackground,
+      contentWindowInsets = WindowInsets.safeDrawing,
+      snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+      bottomBar = {
+        if (showBottomNav) {
+          MotionLabBottomNavBar(
+            currentScreen = currentScreen,
+            onSelect = { viewModel.navigateTo(it) }
+          )
+        }
       }
-    }
-  ) { innerPadding ->
-    Column(
-      modifier = Modifier
-        .fillMaxSize()
-        .padding(innerPadding)
-    ) {
-      if (firestoreError != null) {
-        Surface(
-          color = MotionLabError.copy(alpha = 0.16f),
-          modifier = Modifier
-            .fillMaxWidth()
-            .clickable { viewModel.clearFirestoreError() }
-        ) {
-          Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+    ) { innerPadding ->
+      Column(
+        modifier = Modifier
+          .fillMaxSize()
+          .padding(innerPadding)
+      ) {
+        if (firestoreError != null) {
+          Surface(
+            color = MotionLabError.copy(alpha = 0.16f),
+            modifier = Modifier
+              .fillMaxWidth()
+              .clickable { viewModel.clearFirestoreError() }
           ) {
-            Text(
-              text = firestoreError ?: "",
-              color = MotionLabError,
-              fontSize = 11.sp,
-              modifier = Modifier.weight(1f)
+            Row(
+              modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+              Text(
+                text = firestoreError ?: "",
+                color = MotionLabError,
+                fontSize = 11.sp,
+                modifier = Modifier.weight(1f)
+              )
+              Icon(Icons.Filled.Close, contentDescription = "Dismiss Error", tint = MotionLabError, modifier = Modifier.size(16.dp))
+            }
+          }
+        }
+
+        Box(modifier = Modifier.weight(1f)) {
+          when (currentScreen) {
+            ScreenDestination.HOME -> HomeScreen(viewModel = viewModel)
+            ScreenDestination.EDITOR -> EditorScreen(viewModel = viewModel)
+            ScreenDestination.AI_CREATE_AGENT -> AutonomousCreateScreen(viewModel = viewModel)
+            ScreenDestination.AUDIO_SRT_STUDIO -> AudioSrtScreen(viewModel = viewModel)
+            ScreenDestination.AI_CODE_BRIDGE -> CodeBridgeScreen(viewModel = viewModel)
+            ScreenDestination.ASSET_LIBRARY -> LibraryScreen(viewModel = viewModel)
+            ScreenDestination.TEMPLATES -> TemplatesScreen(viewModel = viewModel)
+            ScreenDestination.ADMIN_LICENSE -> AdminLicenseScreen(
+              viewModel = viewModel,
+              devViewModel = devViewModel,
+              onDisconnectGoogle = {
+                services.googleAuthManager.disconnectGoogleAccount(
+                  credentialManager = credentialManager,
+                  scope = scope,
+                  onBeforeDisconnect = {
+                    viewModel.onGoogleSessionDisconnected()
+                    devViewModel.onGoogleSessionDisconnected()
+                  },
+                  onDisconnected = {
+                    viewModel.showSnackbar("Disconnected Google account. Local editing & API keys remain active.")
+                  }
+                )
+              }
             )
-            Icon(Icons.Filled.Close, contentDescription = "Dismiss Error", tint = MotionLabError, modifier = Modifier.size(16.dp))
+            ScreenDestination.DEVELOPER_MODE_HUB -> DeveloperModeHubScreen(viewModel = viewModel, devViewModel = devViewModel)
+            ScreenDestination.CLAUDE_STUDIO -> ClaudeStudioScreen(viewModel = viewModel, devViewModel = devViewModel)
+            ScreenDestination.THIRD_PARTY_SYSTEM -> ThirdPartySystemScreen(viewModel = viewModel, devViewModel = devViewModel)
+            ScreenDestination.EXTERNAL_VOICE_STUDIO -> ExternalVoiceStudioScreen(viewModel = viewModel, devViewModel = devViewModel)
+            ScreenDestination.VOICE_AUDIO_RESULT -> VoiceAudioResultScreen(viewModel = viewModel, devViewModel = devViewModel)
+            ScreenDestination.AGENT_MANAGEMENT -> AgentManagementScreen(viewModel = viewModel, devViewModel = devViewModel)
+            ScreenDestination.DEV_CODE_TOOLS -> CodeDevToolsScreen(viewModel = viewModel, devViewModel = devViewModel)
+            ScreenDestination.MCP_INTEGRATIONS -> McpIntegrationsScreen(viewModel = viewModel, devViewModel = devViewModel)
+            ScreenDestination.API_KEY_MANAGEMENT -> ApiKeyManagementScreen(viewModel = viewModel, devViewModel = devViewModel)
           }
         }
       }
+    }
 
-      Box(modifier = Modifier.weight(1f)) {
-        when (currentScreen) {
-          ScreenDestination.HOME -> HomeScreen(viewModel = viewModel)
-          ScreenDestination.EDITOR -> EditorScreen(viewModel = viewModel)
-          ScreenDestination.AI_CREATE_AGENT -> AutonomousCreateScreen(viewModel = viewModel)
-          ScreenDestination.AUDIO_SRT_STUDIO -> AudioSrtScreen(viewModel = viewModel)
-          ScreenDestination.AI_CODE_BRIDGE -> CodeBridgeScreen(viewModel = viewModel)
-          ScreenDestination.ASSET_LIBRARY -> LibraryScreen(viewModel = viewModel)
-          ScreenDestination.TEMPLATES -> TemplatesScreen(viewModel = viewModel)
-          ScreenDestination.ADMIN_LICENSE -> AdminLicenseScreen(
-            viewModel = viewModel,
-            onSignOut = {
-              signOutFromMotionLab(
-                credentialManager = credentialManager,
-                scope = scope,
-                onBeforeSignOut = { viewModel.prepareForSignOut() }
-              )
-            }
-          )
-          ScreenDestination.DEVELOPER_MODE_HUB -> DeveloperModeHubScreen(viewModel = viewModel, devViewModel = devViewModel)
-          ScreenDestination.CLAUDE_STUDIO -> ClaudeStudioScreen(viewModel = viewModel, devViewModel = devViewModel)
-          ScreenDestination.THIRD_PARTY_SYSTEM -> ThirdPartySystemScreen(viewModel = viewModel, devViewModel = devViewModel)
-          ScreenDestination.EXTERNAL_VOICE_STUDIO -> ExternalVoiceStudioScreen(viewModel = viewModel, devViewModel = devViewModel)
-          ScreenDestination.VOICE_AUDIO_RESULT -> VoiceAudioResultScreen(viewModel = viewModel, devViewModel = devViewModel)
-          ScreenDestination.AGENT_MANAGEMENT -> AgentManagementScreen(viewModel = viewModel, devViewModel = devViewModel)
-          ScreenDestination.DEV_CODE_TOOLS -> CodeDevToolsScreen(viewModel = viewModel, devViewModel = devViewModel)
-          ScreenDestination.MCP_INTEGRATIONS -> McpIntegrationsScreen(viewModel = viewModel, devViewModel = devViewModel)
-          ScreenDestination.API_KEY_MANAGEMENT -> ApiKeyManagementScreen(viewModel = viewModel, devViewModel = devViewModel)
+    // Shared On-Demand Google Authentication Modal (shown ONLY when a Google-dependent feature requests it)
+    val pendingRequest = googleAuthSession.pendingRequest
+    if (pendingRequest != null) {
+      SharedGoogleAuthModal(
+        session = googleAuthSession,
+        request = pendingRequest,
+        onSignInClicked = { ctx, cm, coroutineScope ->
+          services.googleAuthManager.signInWithGoogle(ctx, cm, coroutineScope)
+        },
+        onApproveIncrementalScope = {
+          services.googleAuthManager.approveIncrementalScope()
+        },
+        onCancel = {
+          services.googleAuthManager.cancelPendingRequest()
         }
-      }
+      )
     }
   }
 }

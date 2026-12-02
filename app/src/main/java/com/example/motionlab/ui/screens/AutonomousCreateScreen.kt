@@ -35,7 +35,7 @@ fun AutonomousCreateScreen(
   val job by viewModel.productionJob.collectAsState()
   val isPaused by viewModel.isProductionPaused.collectAsState()
 
-  var prompt by remember { mutableStateOf("Create a 30-second motivational Bengali short video about overcoming adversity with cinematic mountain visuals") }
+  var prompt by remember { mutableStateOf("") }
   var language by remember { mutableStateOf("Bengali") }
   var style by remember { mutableStateOf("Cinematic Documentary") }
   var durationSec by remember { mutableIntStateOf(30) }

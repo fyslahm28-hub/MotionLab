@@ -37,6 +37,8 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     const val BOOTSTRAP_ADMIN_EMAIL = "fyslahm28@gmail.com"
   }
 
+  fun isAuthenticated(): Boolean = auth.currentUser != null
+
   private fun requireUserId(): String {
     return auth.currentUser?.uid
       ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
@@ -745,7 +747,7 @@ class FirestoreRepository(private val db: FirebaseFirestore) {
     val res = enumValues<ExportResolution>().firstOrNull { it.name == data["resolution"] } ?: ExportResolution.RES_1080P
     val effect = enumValues<VideoEffect>().firstOrNull { it.name == data["activeEffect"] } ?: VideoEffect.NONE
     val mask = enumValues<MaskShape>().firstOrNull { it.name == data["activeMask"] } ?: MaskShape.NONE
-    val coverName = data["coverResName"] as? String ?: "sample_scenic_mountain"
+    val coverName = data["coverResName"] as? String ?: ""
     val createdMs = (data["createdAt"] as? Timestamp)?.toDate()?.time ?: System.currentTimeMillis()
     val updatedMs = (data["updatedAt"] as? Timestamp)?.toDate()?.time ?: createdMs
 

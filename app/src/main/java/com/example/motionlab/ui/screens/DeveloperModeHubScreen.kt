@@ -74,6 +74,12 @@ fun DeveloperModeHubScreen(
         },
         actions = {
           IconButton(
+            onClick = { devViewModel.syncDeveloperWorkspaceToCloud() },
+            modifier = Modifier.testTag("dev_hub_cloud_sync")
+          ) {
+            Icon(Icons.Filled.CloudSync, contentDescription = "Sync Developer Workspace to Cloud", tint = MotionLabAccent)
+          }
+          IconButton(
             onClick = { viewModel.navigateTo(ScreenDestination.API_KEY_MANAGEMENT) },
             modifier = Modifier.testTag("dev_hub_keys_gear")
           ) {

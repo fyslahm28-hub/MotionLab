@@ -350,13 +350,22 @@ private fun CoverThumbnail(project: MotionLabProject) {
   val bmp = coverBmp
   if (bmp != null && !bmp.isRecycled) {
     Image(bmp.asImageBitmap(), contentDescription = "Cover", contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-  } else {
+  } else if (project.coverDrawableRes != 0) {
     Image(
       painter = painterResource(id = project.coverDrawableRes),
       contentDescription = "Cover",
       contentScale = ContentScale.Crop,
       modifier = Modifier.fillMaxSize()
     )
+  } else {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(Color(0xFF102A22)),
+      contentAlignment = Alignment.Center
+    ) {
+      Icon(Icons.Filled.Movie, contentDescription = "Cover", tint = MotionLabAccent.copy(alpha = 0.7f), modifier = Modifier.size(18.dp))
+    }
   }
 }
 
@@ -395,12 +404,18 @@ private fun ClipTrackCard(
     val bmp = thumbBmp
     if (bmp != null && !bmp.isRecycled) {
       Image(bmp.asImageBitmap(), contentDescription = clip.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-    } else {
+    } else if (clip.thumbnailRes != 0) {
       Image(
         painter = painterResource(id = clip.thumbnailRes),
         contentDescription = clip.name,
         contentScale = ContentScale.Crop,
         modifier = Modifier.fillMaxSize()
+      )
+    } else {
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .background(Color(0xFF123026))
       )
     }
     Box(

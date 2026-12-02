@@ -1,7 +1,6 @@
 package com.example
 
 import com.example.motionlab.engine.ProjectEngine
-import com.example.motionlab.engine.SampleData
 import com.example.motionlab.model.*
 import com.example.motionlab.service.CodeBridgeService
 import com.example.motionlab.service.GeminiAiService
@@ -24,9 +23,28 @@ class MotionLabEngineTest {
   private lateinit var licenseService: LicenseService
   private lateinit var codeBridge: CodeBridgeService
 
+  private fun createTestProject(): MotionLabProject = MotionLabProject(
+    id = "test_proj_1",
+    title = "Unit Test Timeline",
+    description = "Local test fixture",
+    aspectRatio = AspectRatio.RATIO_16_9,
+    durationMs = 15000L,
+    videoClips = listOf(
+      VideoClip(id = "c1", name = "Clip 1", durationMs = 5000L, startOffsetMs = 0L),
+      VideoClip(id = "c2", name = "Clip 2", durationMs = 5000L, startOffsetMs = 5000L),
+      VideoClip(id = "c3", name = "Clip 3", durationMs = 5000L, startOffsetMs = 10000L)
+    ),
+    subtitles = listOf(
+      SubtitleItem(id = "s1", index = 1, startMs = 0L, endMs = 4000L, text = "Test caption line")
+    ),
+    textOverlays = listOf(
+      TextOverlayItem(id = "t1", text = "Test Title", startMs = 500L, endMs = 4500L)
+    )
+  )
+
   @Before
   fun setup() {
-    engine = ProjectEngine(SampleData.sampleMountainProject)
+    engine = ProjectEngine(createTestProject())
     qualityInspector = QualityInspectorService()
     licenseService = LicenseService()
     codeBridge = CodeBridgeService(GeminiAiService())
@@ -87,7 +105,7 @@ class MotionLabEngineTest {
 
   @Test
   fun testProjectPackageJsonRoundTrip() {
-    val original = SampleData.sampleBengaliMotivationalProject
+    val original = createTestProject().copy(aspectRatio = AspectRatio.RATIO_9_16)
     val json = MediaImportHelper.exportProjectToPackageJson(original)
     assertTrue(json.contains("MOTIONLAB_PROJECT_PACKAGE"))
 
@@ -104,7 +122,7 @@ class MotionLabEngineTest {
   @Test
   fun testQualityInspectorRealChecksAndAutoFix() {
     // Missing local file + overlapping subtitles + loud BGM over voiceover
-    val broken = SampleData.sampleMountainProject.copy(
+    val broken = createTestProject().copy(
       videoClips = listOf(
         VideoClip(
           id = "bad_clip",

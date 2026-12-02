@@ -43,6 +43,8 @@ class DeveloperFirestoreRepository(private val db: FirebaseFirestore) {
 
   private val auth = Firebase.auth
 
+  fun isAuthenticated(): Boolean = auth.currentUser != null
+
   data class DevWorkspaceSnapshot(
     val aiProviders: List<ExternalAiProvider> = emptyList(),
     val voiceProviders: List<VoiceProviderConfig> = emptyList(),

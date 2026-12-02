@@ -352,7 +352,7 @@ object MediaImportHelper {
         ?: VideoEffect.NONE
       val mask = enumValues<MaskShape>().firstOrNull { it.name == root.optString("activeMask") }
         ?: MaskShape.NONE
-      val coverName = root.optString("coverResName", "sample_scenic_mountain")
+      val coverName = root.optString("coverResName", "")
 
       val clips = mutableListOf<VideoClip>()
       val clipsArr = root.optJSONArray("clips") ?: JSONArray()

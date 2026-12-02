@@ -108,8 +108,9 @@ class RealMp4Renderer(private val appContext: Context) {
               MediaImportHelper.decodeImageBitmap(clip.mediaUri, maxDim = maxOf(targetW, targetH))
             clip.mediaType == MediaType.VIDEO && clip.mediaUri.isNotBlank() ->
               MediaImportHelper.extractVideoFrame(clip.mediaUri, 0L)
-            else ->
+            clip.thumbnailRes != 0 ->
               BitmapFactory.decodeResource(appContext.resources, clip.thumbnailRes)
+            else -> null
           }
           if (bmp != null) bitmapCache[key] = bmp
         }

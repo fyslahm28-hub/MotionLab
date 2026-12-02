@@ -40,7 +40,7 @@ fun AudioSrtScreen(
   val presets = viewModel.audioSrtService.voicePresets
 
   var selectedTab by remember { mutableIntStateOf(0) }
-  var scriptText by remember { mutableStateOf("স্বপ্ন দেখতে ভয় পেয়ো না, কারণ সাহসই বিজয়ের প্রথম চাবিকাঠি।") }
+  var scriptText by remember { mutableStateOf("") }
   var selectedPreset by remember { mutableStateOf(presets.first()) }
   var speed by remember { mutableFloatStateOf(1.0f) }
   var pitch by remember { mutableFloatStateOf(1.0f) }

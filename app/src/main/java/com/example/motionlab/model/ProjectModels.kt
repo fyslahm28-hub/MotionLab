@@ -1,7 +1,6 @@
 package com.example.motionlab.model
 
 import androidx.annotation.DrawableRes
-import com.example.R
 
 enum class AspectRatio(val label: String, val ratio: Float, val widthDp: Int, val heightDp: Int) {
   RATIO_16_9("16:9", 16f / 9f, 320, 180),
@@ -75,7 +74,7 @@ enum class MediaType {
 data class VideoClip(
   val id: String,
   val name: String,
-  @DrawableRes val thumbnailRes: Int = R.drawable.sample_scenic_mountain,
+  @DrawableRes val thumbnailRes: Int = 0,
   val mediaUri: String = "",
   val mediaType: MediaType = MediaType.RESOURCE,
   val durationMs: Long = 5000L,
@@ -161,7 +160,7 @@ data class StoryboardScene(
   val visualDescription: String,
   val voiceoverScript: String,
   val durationSec: Int,
-  @DrawableRes val sceneVisualRes: Int = R.drawable.sample_scenic_mountain,
+  @DrawableRes val sceneVisualRes: Int = 0,
   val cameraMovement: String = "Slow Cinematic Push In",
   val mood: String = "Inspiring"
 )
@@ -187,7 +186,7 @@ data class MotionLabProject(
   val aspectRatio: AspectRatio = AspectRatio.RATIO_16_9,
   val resolution: ExportResolution = ExportResolution.RES_1080P,
   val fps: Int = 30,
-  val durationMs: Long = 30000L,
+  val durationMs: Long = 0L,
   val videoClips: List<VideoClip> = emptyList(),
   val audioTracks: List<AudioTrackItem> = emptyList(),
   val subtitles: List<SubtitleItem> = emptyList(),
@@ -199,27 +198,43 @@ data class MotionLabProject(
   val activeMask: MaskShape = MaskShape.NONE,
   val overlayUri: String = "",
   val overlayOpacity: Float = 0.45f,
-  @DrawableRes val coverDrawableRes: Int = R.drawable.sample_scenic_mountain,
-  val coverResName: String = "sample_scenic_mountain",
+  @DrawableRes val coverDrawableRes: Int = 0,
+  val coverResName: String = "",
   val coverUri: String = "",
   val updatedAt: Long = System.currentTimeMillis(),
   val createdAt: Long = System.currentTimeMillis(),
   val isArchived: Boolean = false,
   val versionCount: Int = 1,
   val versionHistory: List<ProjectVersion> = emptyList()
-)
+) {
+  val hasContent: Boolean
+    get() = videoClips.isNotEmpty() || audioTracks.isNotEmpty() || subtitles.isNotEmpty() || textOverlays.isNotEmpty() || scenes.isNotEmpty()
+
+  companion object {
+    fun createEmpty(
+      id: String = "proj_empty",
+      title: String = "Untitled Project",
+      description: String = "",
+      aspectRatio: AspectRatio = AspectRatio.RATIO_16_9
+    ): MotionLabProject = MotionLabProject(
+      id = id,
+      title = title,
+      description = description,
+      aspectRatio = aspectRatio,
+      resolution = ExportResolution.RES_1080P,
+      fps = 30,
+      durationMs = 0L,
+      coverDrawableRes = 0,
+      coverResName = "",
+      createdAt = System.currentTimeMillis(),
+      updatedAt = System.currentTimeMillis()
+    )
+  }
+}
 
 object DrawableNameMapper {
-  fun toName(@DrawableRes resId: Int): String = when (resId) {
-    R.drawable.sample_cyberpunk -> "sample_cyberpunk"
-    R.drawable.sample_sunset -> "sample_sunset"
-    else -> "sample_scenic_mountain"
-  }
+  fun toName(@DrawableRes resId: Int): String = ""
 
   @DrawableRes
-  fun toResId(name: String?): Int = when (name) {
-    "sample_cyberpunk" -> R.drawable.sample_cyberpunk
-    "sample_sunset" -> R.drawable.sample_sunset
-    else -> R.drawable.sample_scenic_mountain
-  }
+  fun toResId(name: String?): Int = 0
 }

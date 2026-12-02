@@ -1,12 +1,12 @@
 package com.example.motionlab.ui.screens
 
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -20,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
@@ -29,12 +30,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
-import com.example.motionlab.engine.SampleData
+import com.example.motionlab.model.MediaType
 import com.example.motionlab.model.MotionLabProject
+import com.example.motionlab.service.MediaImportHelper
 import com.example.motionlab.ui.components.formatTimecode
 import com.example.motionlab.ui.theme.*
 import com.example.motionlab.viewmodel.MotionLabViewModel
 import com.example.motionlab.viewmodel.ScreenDestination
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 fun HomeScreen(
@@ -43,6 +47,7 @@ fun HomeScreen(
   val projects by viewModel.projects.collectAsState()
   val activeProject by viewModel.activeProject.collectAsState()
   val licenseState by viewModel.licenseState.collectAsState()
+  val googleSession by viewModel.googleAuthManager.session.collectAsState()
 
   var showMoreTools by remember { mutableStateOf(false) }
   var showArchived by remember { mutableStateOf(false) }
@@ -199,6 +204,9 @@ fun HomeScreen(
             MiniToolButton("Dev Mode", Icons.Filled.Terminal) {
               viewModel.navigateTo(ScreenDestination.DEVELOPER_MODE_HUB)
             }
+            MiniToolButton("Cloud Sync", Icons.Filled.CloudSync) {
+              viewModel.syncActiveProjectToCloudWithAuth()
+            }
           }
         }
       }
@@ -268,71 +276,118 @@ fun HomeScreen(
       }
     }
 
-    // 4. Continue Editing Hero Card (Active Project)
+    // 4. Active Project Hero Card (or clean Start Production card when empty)
     item {
-      Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = MotionLabSurface,
-        modifier = Modifier
-          .fillMaxWidth()
-          .border(1.dp, MotionLabBorder, RoundedCornerShape(18.dp))
-          .clickable { viewModel.navigateTo(ScreenDestination.EDITOR) }
-          .testTag("continue_editing_hero")
-      ) {
-        Box(modifier = Modifier.height(172.dp)) {
-          Image(
-            painter = painterResource(id = activeProject.coverDrawableRes),
-            contentDescription = activeProject.title,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize()
-          )
-          Box(
-            modifier = Modifier
-              .fillMaxSize()
-              .background(
-                Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f)))
-              )
-          )
-          Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = Color.Black.copy(alpha = 0.65f),
-            modifier = Modifier
-              .align(Alignment.TopEnd)
-              .padding(10.dp)
-          ) {
-            Text(
-              text = "${activeProject.resolution.label} • ${activeProject.aspectRatio.label}",
-              color = MotionLabAccent,
-              fontSize = 10.sp,
-              fontWeight = FontWeight.Bold,
-              modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+      if (activeProject.hasContent) {
+        Surface(
+          shape = RoundedCornerShape(18.dp),
+          color = MotionLabSurface,
+          modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MotionLabBorder, RoundedCornerShape(18.dp))
+            .clickable { viewModel.navigateTo(ScreenDestination.EDITOR) }
+            .testTag("continue_editing_hero")
+        ) {
+          Box(modifier = Modifier.height(172.dp)) {
+            ProjectCoverArt(
+              project = activeProject,
+              modifier = Modifier.fillMaxSize()
             )
-          }
-          Row(
-            modifier = Modifier
-              .align(Alignment.BottomStart)
-              .fillMaxWidth()
-              .padding(14.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-          ) {
-            Column(modifier = Modifier.weight(1f)) {
-              Text("CONTINUE EDITING", color = MotionLabAccent, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
-              Text(activeProject.title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-              Text(
-                "${activeProject.videoClips.size} clips • ${formatTimecode(activeProject.durationMs)} • Cloud Synced",
-                color = MotionLabTextSecondary,
-                fontSize = 11.sp
-              )
-            }
             Box(
               modifier = Modifier
-                .size(44.dp)
-                .clip(CircleShape)
-                .background(MotionLabPrimary),
-              contentAlignment = Alignment.Center
+                .fillMaxSize()
+                .background(
+                  Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f)))
+                )
+            )
+            Surface(
+              shape = RoundedCornerShape(14.dp),
+              color = Color.Black.copy(alpha = 0.65f),
+              modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(10.dp)
             ) {
-              Icon(Icons.Filled.PlayArrow, contentDescription = "Open Editor", tint = Color.White)
+              Text(
+                text = "${activeProject.resolution.label} • ${activeProject.aspectRatio.label}",
+                color = MotionLabAccent,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+              )
+            }
+            Row(
+              modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth()
+                .padding(14.dp),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text("CONTINUE EDITING", color = MotionLabAccent, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                Text(activeProject.title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                  "${activeProject.videoClips.size} clips • ${formatTimecode(activeProject.durationMs)} • ${if (googleSession.isConnected) "Cloud Synced" else "Local Workspace"}",
+                  color = MotionLabTextSecondary,
+                  fontSize = 11.sp
+                )
+              }
+              Box(
+                modifier = Modifier
+                  .size(44.dp)
+                  .clip(CircleShape)
+                  .background(MotionLabPrimary),
+                contentAlignment = Alignment.Center
+              ) {
+                Icon(Icons.Filled.PlayArrow, contentDescription = "Open Editor", tint = Color.White)
+              }
+            }
+          }
+        }
+      } else {
+        Surface(
+          shape = RoundedCornerShape(18.dp),
+          color = MotionLabSurface,
+          modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MotionLabBorder, RoundedCornerShape(18.dp))
+            .testTag("start_production_card")
+        ) {
+          Column(
+            modifier = Modifier
+              .background(
+                Brush.linearGradient(listOf(Color(0xFF0E261E), Color(0xFF091813)))
+              )
+              .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+          ) {
+            Text("START YOUR PRODUCTION", color = MotionLabAccent, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+            Text(
+              "Create a blank video timeline, import media from your device, or direct a project with AI.",
+              color = MotionLabTextSecondary,
+              fontSize = 12.sp
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+              Button(
+                onClick = { viewModel.createNewBlankProject() },
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = MotionLabPrimary),
+                modifier = Modifier.weight(1f)
+              ) {
+                Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("New Project", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+              }
+              OutlinedButton(
+                onClick = { viewModel.navigateTo(ScreenDestination.AI_CREATE_AGENT) },
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, MotionLabAccent.copy(alpha = 0.6f)),
+                modifier = Modifier.weight(1f)
+              ) {
+                Icon(Icons.Filled.AutoFixHigh, contentDescription = null, tint = MotionLabAccent, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("AI Create", color = MotionLabAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+              }
             }
           }
         }
@@ -403,46 +458,6 @@ fun HomeScreen(
       }
     }
 
-    // 7. Starter Templates Strip
-    item {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-      ) {
-        Text("Starter Templates", color = MotionLabTextMain, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-        TextButton(onClick = { viewModel.navigateTo(ScreenDestination.TEMPLATES) }) {
-          Text("See All", color = MotionLabAccent, fontSize = 12.sp)
-        }
-      }
-      LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        items(SampleData.starterTemplates, key = { it.id }) { tpl ->
-          Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = MotionLabSurface,
-            modifier = Modifier
-              .width(168.dp)
-              .border(1.dp, MotionLabBorder, RoundedCornerShape(14.dp))
-              .clickable { viewModel.createProjectFromTemplate(tpl) }
-          ) {
-            Column {
-              Image(
-                painter = painterResource(id = tpl.coverDrawableRes),
-                contentDescription = tpl.title,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .height(90.dp)
-              )
-              Column(modifier = Modifier.padding(10.dp)) {
-                Text(tpl.title, color = MotionLabTextMain, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text("${tpl.aspectRatio.label} • ${tpl.durationMs / 1000}s", color = MotionLabTextMuted, fontSize = 10.sp)
-              }
-            }
-          }
-        }
-      }
-    }
   }
 
   // Rename Project Dialog
@@ -575,10 +590,8 @@ private fun ProjectListRow(
       modifier = Modifier.padding(10.dp),
       verticalAlignment = Alignment.CenterVertically
     ) {
-      Image(
-        painter = painterResource(id = project.coverDrawableRes),
-        contentDescription = project.title,
-        contentScale = ContentScale.Crop,
+      ProjectCoverArt(
+        project = project,
         modifier = Modifier
           .size(64.dp, 48.dp)
           .clip(RoundedCornerShape(8.dp))
@@ -613,3 +626,64 @@ private fun ProjectListRow(
     }
   }
 }
+
+@Composable
+private fun ProjectCoverArt(
+  project: MotionLabProject,
+  modifier: Modifier = Modifier
+) {
+  val mediaCandidate = remember(project.coverUri, project.videoClips) {
+    when {
+      project.coverUri.isNotBlank() -> project.coverUri to MediaType.IMAGE
+      else -> project.videoClips.firstOrNull { it.mediaUri.isNotBlank() }?.let { it.mediaUri to it.mediaType }
+    }
+  }
+  var coverBitmap by remember { mutableStateOf<Bitmap?>(null) }
+  LaunchedEffect(mediaCandidate) {
+    coverBitmap = if (mediaCandidate != null) {
+      withContext(Dispatchers.IO) {
+        when (mediaCandidate.second) {
+          MediaType.VIDEO -> MediaImportHelper.extractVideoFrame(mediaCandidate.first, 0L)
+          MediaType.IMAGE -> MediaImportHelper.decodeImageBitmap(mediaCandidate.first, 480)
+          MediaType.RESOURCE -> null
+        }
+      }
+    } else null
+  }
+
+  val bmp = coverBitmap
+  when {
+    bmp != null && !bmp.isRecycled -> {
+      Image(
+        bitmap = bmp.asImageBitmap(),
+        contentDescription = project.title,
+        contentScale = ContentScale.Crop,
+        modifier = modifier
+      )
+    }
+    project.coverDrawableRes != 0 -> {
+      Image(
+        painter = painterResource(id = project.coverDrawableRes),
+        contentDescription = project.title,
+        contentScale = ContentScale.Crop,
+        modifier = modifier
+      )
+    }
+    else -> {
+      Box(
+        modifier = modifier.background(
+          Brush.linearGradient(listOf(Color(0xFF102D24), Color(0xFF0A1B16)))
+        ),
+        contentAlignment = Alignment.Center
+      ) {
+        Icon(
+          imageVector = Icons.Filled.Movie,
+          contentDescription = project.title,
+          tint = MotionLabAccent.copy(alpha = 0.65f),
+          modifier = Modifier.size(24.dp)
+        )
+      }
+    }
+  }
+}
+

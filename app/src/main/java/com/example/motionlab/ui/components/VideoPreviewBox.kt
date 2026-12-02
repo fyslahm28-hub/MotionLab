@@ -193,7 +193,7 @@ fun VideoPreviewBox(
               alpha = animAlpha
             }
         )
-      } else if (activeClip != null) {
+      } else if (activeClip != null && activeClip.thumbnailRes != 0) {
         Image(
           painter = painterResource(id = activeClip.thumbnailRes),
           contentDescription = activeClip.name,
@@ -209,6 +209,41 @@ fun VideoPreviewBox(
               alpha = animAlpha
             }
         )
+      } else if (activeClip != null) {
+        Box(
+          modifier = Modifier
+            .fillMaxSize()
+            .background(
+              Brush.linearGradient(
+                listOf(Color(0xFF0E2920), Color(0xFF0A1B16), Color(0xFF133329))
+              )
+            )
+            .graphicsLayer {
+              scaleX = animScale
+              scaleY = animScale
+              translationX = animTx
+              rotationZ = activeClip.rotationDeg
+              alpha = animAlpha
+            },
+          contentAlignment = Alignment.Center
+        ) {
+          Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(16.dp)) {
+            Text(
+              text = activeClip.name,
+              color = MotionLabAccent.copy(alpha = 0.85f),
+              fontSize = 13.sp,
+              fontWeight = FontWeight.SemiBold,
+              textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+              text = "Import video or photo to attach footage",
+              color = MotionLabTextMuted,
+              fontSize = 11.sp,
+              textAlign = TextAlign.Center
+            )
+          }
+        }
       } else {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
           Text("Empty Timeline — Tap + to Import Media", color = MotionLabTextMuted, fontSize = 13.sp)
