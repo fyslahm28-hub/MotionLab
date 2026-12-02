@@ -92,6 +92,9 @@ jobs:
           elif [ -f "debug.keystore.base64" ]; then
             base64 -d debug.keystore.base64 > debug.keystore
             echo "Restored debug.keystore from debug.keystore.base64 (matches Firebase SHA-1)."
+          elif [ -f ".github/ci-debug-signing.b64" ]; then
+            base64 -d .github/ci-debug-signing.b64 > debug.keystore
+            echo "Restored debug.keystore from .github/ci-debug-signing.b64 (matches Firebase SHA-1)."
           else
             keytool -genkeypair -v \
               -keystore debug.keystore \
@@ -102,14 +105,15 @@ jobs:
               -keysize 2048 \
               -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
-            echo "Generated fresh debug.keystore."
+            echo "Generated fresh debug.keystore (warning: random SHA-1 will not match Firebase Google Sign-In)."
           fi
-          SHA1_HEX="$(keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android -keypass android | grep -i 'SHA1:' | head -n 1 | sed 's/.*SHA1:[[:space:]]*//I' | tr -d ':' | tr '[:upper:]' '[:lower:]')"
-          echo "Debug APK Signing SHA-1 (hex): ${SHA1_HEX}"
+          SHA1_COLON="$(keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android -keypass android | grep -i 'SHA1:' | head -n 1 | sed 's/.*SHA1:[[:space:]]*//I' | tr -d '[:space:]')"
+          SHA1_HEX="$(echo "${SHA1_COLON}" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          echo "Debug APK Signing SHA-1: ${SHA1_COLON} (${SHA1_HEX})"
           if [ -f "app/google-services.json" ] && grep -qi "$SHA1_HEX" app/google-services.json; then
             echo "Verified: debug.keystore SHA-1 matches app/google-services.json for Google Sign-In."
           else
-            echo "::warning::debug.keystore SHA-1 (${SHA1_HEX}) did not match app/google-services.json."
+            echo "::warning::debug.keystore SHA-1 (${SHA1_COLON}) did not match app/google-services.json."
           fi
 
       - name: Run unit tests (optional)
