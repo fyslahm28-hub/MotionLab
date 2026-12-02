@@ -1,0 +1,429 @@
+package com.example.motionlab.service
+
+import com.example.motionlab.model.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+/**
+ * Real multi-protocol AI provider client.
+ * Supports:
+ * - Firebase AI Logic (built-in keyless Gemini via GeminiAiService)
+ * - Anthropic Messages API (/v1/messages, /v1/models with x-api-key + anthropic-version)
+ * - OpenAI-compatible APIs (OpenAI, OpenRouter, Groq, Local Ollama/LM Studio)
+ * - Custom HTTP JSON APIs
+ *
+ * Strictly forbids fabricating model lists or pretending failed calls succeeded.
+ */
+class ExternalLlmClient(
+  private val keyVault: SecureKeyVault,
+  private val geminiAi: GeminiAiService,
+  private val httpClient: OkHttpClient = defaultHttpClient()
+) {
+
+  companion object {
+    private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    const val ANTHROPIC_VERSION = "2023-06-01"
+
+    fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+      .connectTimeout(20, TimeUnit.SECONDS)
+      .readTimeout(60, TimeUnit.SECONDS)
+      .writeTimeout(30, TimeUnit.SECONDS)
+      .build()
+  }
+
+  data class ProviderTestResult(
+    val success: Boolean,
+    val httpStatus: Int,
+    val latencyMs: Long,
+    val discoveredModels: List<String>,
+    val message: String,
+    val usageNote: String = ""
+  )
+
+  data class ChatCompletionResult(
+    val success: Boolean,
+    val text: String,
+    val httpStatus: Int,
+    val latencyMs: Long,
+    val tokenUsage: String = "",
+    val error: String? = null
+  )
+
+  suspend fun testConnectionAndDiscoverModels(provider: ExternalAiProvider): ProviderTestResult {
+    if (!provider.enabled) {
+      return ProviderTestResult(false, 0, 0L, emptyList(), "Provider is disabled.")
+    }
+
+    if (provider.protocol == LlmProtocol.FIREBASE_GEMINI) {
+      val started = System.currentTimeMillis()
+      return try {
+        val ping = geminiAi.runDeveloperPrompt(
+          systemPrompt = "Reply with OK.",
+          userPrompt = "Ping"
+        )
+        val elapsed = System.currentTimeMillis() - started
+        ProviderTestResult(
+          success = true,
+          httpStatus = 200,
+          latencyMs = elapsed,
+          discoveredModels = listOf(GeminiAiService.MODEL_NAME),
+          message = "Connected to Firebase AI Logic (${GeminiAiService.MODEL_NAME}): ${ping.take(40)}",
+          usageNote = "Authenticated via Firebase App Check (no client API key required)"
+        )
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        ProviderTestResult(
+          success = false,
+          httpStatus = 0,
+          latencyMs = System.currentTimeMillis() - started,
+          discoveredModels = listOf(GeminiAiService.MODEL_NAME),
+          message = "Firebase AI Logic check failed: ${e.localizedMessage ?: "Network/App Check error"}"
+        )
+      }
+    }
+
+    val allowLocal = provider.protocol == LlmProtocol.LOCAL_LLM
+    val urlCheck = EndpointSecurityValidator.validateApiBaseUrl(
+      rawUrl = provider.baseUrl,
+      allowLocalHttp = allowLocal,
+      requireApiPath = provider.protocol == LlmProtocol.CUSTOM_HTTP
+    )
+    if (!urlCheck.isValid) {
+      return ProviderTestResult(false, 0, 0L, emptyList(), urlCheck.error ?: "Invalid Base URL")
+    }
+
+    val secret = if (provider.authMethod == AuthMethod.NONE) "" else keyVault.getKey(provider.vaultKeyId).orEmpty()
+    if (provider.authMethod != AuthMethod.NONE && secret.isBlank()) {
+      return ProviderTestResult(false, 0, 0L, emptyList(), "API key is missing. Configure a key in API Key Management or Provider settings.")
+    }
+
+    if (!EndpointSecurityValidator.checkRateLimit("test_${provider.id}", maxCallsPerMinute = 20)) {
+      return ProviderTestResult(false, 429, 0L, emptyList(), "Rate limit exceeded. Wait a moment before testing again.")
+    }
+
+    return withContext(Dispatchers.IO) {
+      val started = System.currentTimeMillis()
+      try {
+        val modelsEndpoint = resolveModelsEndpoint(urlCheck.normalizedUrl, provider.protocol)
+        val reqBuilder = Request.Builder().url(modelsEndpoint).get()
+        applyAuthHeaders(reqBuilder, provider, secret)
+        if (provider.protocol == LlmProtocol.ANTHROPIC) {
+          reqBuilder.addHeader("anthropic-version", ANTHROPIC_VERSION)
+        }
+
+        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+          val elapsed = System.currentTimeMillis() - started
+          val body = resp.body?.string().orEmpty()
+          if (resp.isSuccessful) {
+            val models = parseModelIdsFromResponse(body, provider.protocol)
+            val msg = if (models.isNotEmpty()) {
+              "Connected (HTTP ${resp.code}) • Discovered ${models.size} models"
+            } else {
+              "Connected (HTTP ${resp.code}) • Endpoint returned no model list; register models manually."
+            }
+            ProviderTestResult(
+              success = true,
+              httpStatus = resp.code,
+              latencyMs = elapsed,
+              discoveredModels = models,
+              message = msg,
+              usageNote = if (provider.isBillable) "External billable API • usage billed by provider" else "Local/free endpoint"
+            )
+          } else {
+            val safeErr = EndpointSecurityValidator.redactSecrets(extractHttpErrorMessage(body, resp.code), listOf(secret))
+            ProviderTestResult(
+              success = false,
+              httpStatus = resp.code,
+              latencyMs = elapsed,
+              discoveredModels = emptyList(),
+              message = "HTTP ${resp.code}: $safeErr"
+            )
+          }
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        val safeErr = EndpointSecurityValidator.redactSecrets(e.localizedMessage ?: "Network request failed", listOf(secret))
+        ProviderTestResult(false, 0, System.currentTimeMillis() - started, emptyList(), safeErr)
+      }
+    }
+  }
+
+  suspend fun sendChatCompletion(
+    provider: ExternalAiProvider,
+    modelId: String,
+    systemPrompt: String,
+    messages: List<Pair<String, String>>, // (role: "user"|"assistant", content)
+    maxTokens: Int = 1500
+  ): ChatCompletionResult {
+    if (!provider.enabled) {
+      return ChatCompletionResult(false, "", 0, 0L, error = "Provider '${provider.name}' is disabled.")
+    }
+
+    if (provider.protocol == LlmProtocol.FIREBASE_GEMINI) {
+      val started = System.currentTimeMillis()
+      return try {
+        val compiledConversation = messages.joinToString("\n\n") { (role, text) ->
+          "${role.uppercase()}: $text"
+        }
+        val reply = geminiAi.runDeveloperPrompt(systemPrompt = systemPrompt, userPrompt = compiledConversation)
+        ChatCompletionResult(
+          success = true,
+          text = reply,
+          httpStatus = 200,
+          latencyMs = System.currentTimeMillis() - started,
+          tokenUsage = "Firebase AI Logic (${GeminiAiService.MODEL_NAME})"
+        )
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        ChatCompletionResult(
+          success = false,
+          text = "",
+          httpStatus = 0,
+          latencyMs = System.currentTimeMillis() - started,
+          error = e.localizedMessage ?: "Gemini request failed."
+        )
+      }
+    }
+
+    val chosenModel = modelId.ifBlank { provider.activeModel }
+    if (chosenModel.isBlank()) {
+      return ChatCompletionResult(false, "", 0, 0L, error = "No model selected for '${provider.name}'. Discover or register a model first.")
+    }
+
+    val allowLocal = provider.protocol == LlmProtocol.LOCAL_LLM
+    val urlCheck = EndpointSecurityValidator.validateApiBaseUrl(
+      rawUrl = provider.baseUrl,
+      allowLocalHttp = allowLocal,
+      requireApiPath = provider.protocol == LlmProtocol.CUSTOM_HTTP
+    )
+    if (!urlCheck.isValid) {
+      return ChatCompletionResult(false, "", 0, 0L, error = urlCheck.error)
+    }
+
+    val secret = if (provider.authMethod == AuthMethod.NONE) "" else keyVault.getKey(provider.vaultKeyId).orEmpty()
+    if (provider.authMethod != AuthMethod.NONE && secret.isBlank()) {
+      return ChatCompletionResult(false, "", 0, 0L, error = "API key for '${provider.name}' is not configured.")
+    }
+
+    if (!EndpointSecurityValidator.checkRateLimit("chat_${provider.id}", maxCallsPerMinute = 30)) {
+      return ChatCompletionResult(false, "", 429, 0L, error = "Rate limit exceeded for '${provider.name}'.")
+    }
+
+    return withContext(Dispatchers.IO) {
+      val started = System.currentTimeMillis()
+      try {
+        val (endpoint, payloadJson) = buildChatRequestPayload(
+          baseUrl = urlCheck.normalizedUrl,
+          protocol = provider.protocol,
+          modelId = chosenModel,
+          systemPrompt = systemPrompt,
+          messages = messages,
+          maxTokens = maxTokens
+        )
+
+        val reqBuilder = Request.Builder()
+          .url(endpoint)
+          .post(payloadJson.toString().toRequestBody(JSON_MEDIA_TYPE))
+        applyAuthHeaders(reqBuilder, provider, secret)
+        if (provider.protocol == LlmProtocol.ANTHROPIC) {
+          reqBuilder.addHeader("anthropic-version", ANTHROPIC_VERSION)
+        }
+
+        httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+          val elapsed = System.currentTimeMillis() - started
+          val body = resp.body?.string().orEmpty()
+          if (resp.isSuccessful) {
+            val (text, usage) = parseChatResponse(body, provider.protocol)
+            if (text.isBlank()) {
+              ChatCompletionResult(false, "", resp.code, elapsed, error = "Provider returned an empty response body.")
+            } else {
+              ChatCompletionResult(true, text, resp.code, elapsed, tokenUsage = usage)
+            }
+          } else {
+            val safeErr = EndpointSecurityValidator.redactSecrets(extractHttpErrorMessage(body, resp.code), listOf(secret))
+            ChatCompletionResult(false, "", resp.code, elapsed, error = "HTTP ${resp.code}: $safeErr")
+          }
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        val safeErr = EndpointSecurityValidator.redactSecrets(e.localizedMessage ?: "Network request failed", listOf(secret))
+        ChatCompletionResult(false, "", 0, System.currentTimeMillis() - started, error = safeErr)
+      }
+    }
+  }
+
+  fun resolveModelsEndpoint(baseUrl: String, protocol: LlmProtocol): String {
+    val clean = baseUrl.trimEnd('/')
+    return when (protocol) {
+      LlmProtocol.ANTHROPIC -> if (clean.endsWith("/v1")) "$clean/models" else "$clean/v1/models"
+      LlmProtocol.OPENROUTER -> if (clean.endsWith("/v1")) "$clean/models" else "$clean/v1/models"
+      LlmProtocol.OPENAI_COMPATIBLE, LlmProtocol.GROQ ->
+        if (clean.endsWith("/v1")) "$clean/models" else "$clean/v1/models"
+      LlmProtocol.LOCAL_LLM ->
+        if (clean.endsWith("/v1")) "$clean/models" else "$clean/v1/models"
+      LlmProtocol.CUSTOM_HTTP -> clean
+      LlmProtocol.FIREBASE_GEMINI -> "firebase://ai-logic"
+    }
+  }
+
+  fun buildChatRequestPayload(
+    baseUrl: String,
+    protocol: LlmProtocol,
+    modelId: String,
+    systemPrompt: String,
+    messages: List<Pair<String, String>>,
+    maxTokens: Int
+  ): Pair<String, JSONObject> {
+    val clean = baseUrl.trimEnd('/')
+    return when (protocol) {
+      LlmProtocol.ANTHROPIC -> {
+        val endpoint = if (clean.endsWith("/v1")) "$clean/messages" else "$clean/v1/messages"
+        val msgArray = JSONArray()
+        messages.forEach { (role, content) ->
+          val normalizedRole = if (role.equals("assistant", ignoreCase = true)) "assistant" else "user"
+          msgArray.put(JSONObject().put("role", normalizedRole).put("content", content))
+        }
+        val body = JSONObject()
+          .put("model", modelId)
+          .put("max_tokens", maxTokens.coerceIn(128, 8192))
+          .put("messages", msgArray)
+        if (systemPrompt.isNotBlank()) {
+          body.put("system", systemPrompt)
+        }
+        endpoint to body
+      }
+      LlmProtocol.CUSTOM_HTTP -> {
+        val msgArray = JSONArray()
+        if (systemPrompt.isNotBlank()) {
+          msgArray.put(JSONObject().put("role", "system").put("content", systemPrompt))
+        }
+        messages.forEach { (role, content) ->
+          msgArray.put(JSONObject().put("role", role).put("content", content))
+        }
+        val body = JSONObject()
+          .put("model", modelId)
+          .put("messages", msgArray)
+          .put("max_tokens", maxTokens)
+        clean to body
+      }
+      else -> {
+        val endpoint = if (clean.endsWith("/v1")) "$clean/chat/completions" else "$clean/v1/chat/completions"
+        val msgArray = JSONArray()
+        if (systemPrompt.isNotBlank()) {
+          msgArray.put(JSONObject().put("role", "system").put("content", systemPrompt))
+        }
+        messages.forEach { (role, content) ->
+          val normalizedRole = when (role.lowercase()) {
+            "assistant" -> "assistant"
+            "system" -> "system"
+            else -> "user"
+          }
+          msgArray.put(JSONObject().put("role", normalizedRole).put("content", content))
+        }
+        val body = JSONObject()
+          .put("model", modelId)
+          .put("messages", msgArray)
+          .put("max_tokens", maxTokens.coerceIn(128, 8192))
+          .put("temperature", 0.4)
+        endpoint to body
+      }
+    }
+  }
+
+  fun parseModelIdsFromResponse(body: String, protocol: LlmProtocol): List<String> {
+    if (body.isBlank()) return emptyList()
+    return try {
+      val root = JSONObject(body)
+      val out = mutableListOf<String>()
+      val dataArr = root.optJSONArray("data") ?: root.optJSONArray("models")
+      if (dataArr != null) {
+        for (i in 0 until dataArr.length().coerceAtMost(80)) {
+          val obj = dataArr.optJSONObject(i)
+          val id = obj?.optString("id")?.takeIf { it.isNotBlank() }
+            ?: obj?.optString("name")?.takeIf { it.isNotBlank() }
+          if (id != null) out.add(id)
+        }
+      }
+      out.distinct()
+    } catch (_: Exception) {
+      emptyList()
+    }
+  }
+
+  fun parseChatResponse(body: String, protocol: LlmProtocol): Pair<String, String> {
+    val root = JSONObject(body)
+    return when (protocol) {
+      LlmProtocol.ANTHROPIC -> {
+        val contentArr = root.optJSONArray("content")
+        val sb = StringBuilder()
+        if (contentArr != null) {
+          for (i in 0 until contentArr.length()) {
+            val block = contentArr.optJSONObject(i)
+            if (block?.optString("type") == "text") {
+              sb.append(block.optString("text"))
+            }
+          }
+        }
+        val usage = root.optJSONObject("usage")
+        val usageStr = if (usage != null) {
+          "in: ${usage.optInt("input_tokens")} • out: ${usage.optInt("output_tokens")} tok"
+        } else ""
+        sb.toString().trim() to usageStr
+      }
+      else -> {
+        val choices = root.optJSONArray("choices")
+        val first = choices?.optJSONObject(0)
+        val text = first?.optJSONObject("message")?.optString("content")
+          ?: first?.optString("text")
+          ?: root.optString("output_text")
+          ?: root.optString("response")
+          ?: ""
+        val usage = root.optJSONObject("usage")
+        val usageStr = if (usage != null) {
+          val total = usage.optInt("total_tokens", 0)
+          if (total > 0) "$total tokens" else "in: ${usage.optInt("prompt_tokens")} • out: ${usage.optInt("completion_tokens")}"
+        } else ""
+        text.trim() to usageStr
+      }
+    }
+  }
+
+  private fun applyAuthHeaders(builder: Request.Builder, provider: ExternalAiProvider, secret: String) {
+    if (provider.protocol == LlmProtocol.OPENROUTER) {
+      builder.addHeader("HTTP-Referer", "https://motionlab.ai")
+      builder.addHeader("X-Title", "MOTIONLAB AI Studio")
+    }
+    if (secret.isBlank() || provider.authMethod == AuthMethod.NONE) return
+    val headerName = when (provider.authMethod) {
+      AuthMethod.CUSTOM_HEADER -> provider.customHeaderName.ifBlank { "X-API-Key" }
+      else -> provider.authMethod.defaultHeader
+    }
+    if (headerName.isNotBlank()) {
+      builder.addHeader(headerName, "${provider.authMethod.prefix}$secret")
+    }
+  }
+
+  private fun extractHttpErrorMessage(body: String, code: Int): String {
+    return try {
+      val obj = JSONObject(body)
+      obj.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
+        ?: obj.optString("message").takeIf { it.isNotBlank() }
+        ?: obj.optString("detail").takeIf { it.isNotBlank() }
+        ?: "Request rejected with HTTP $code"
+    } catch (_: Exception) {
+      body.take(180).ifBlank { "Request failed with HTTP $code" }
+    }
+  }
+}

@@ -518,4 +518,34 @@ class GeminiAiService {
       throw e
     }
   }
+
+  private val developerChatModel by lazy {
+    Firebase.ai.generativeModel(
+      modelName = MODEL_NAME,
+      generationConfig = generationConfig {
+        temperature = 0.45f
+      }
+    )
+  }
+
+  suspend fun runDeveloperPrompt(
+    systemPrompt: String,
+    userPrompt: String
+  ): String = withTimeout(TIMEOUT_MS) {
+    try {
+      val combined = buildString {
+        if (systemPrompt.isNotBlank()) {
+          appendLine("System Instructions: ${systemPrompt.take(2000)}")
+          appendLine()
+        }
+        append(userPrompt.take(16000))
+      }
+      val response = developerChatModel.generateContent(combined)
+      response.text?.trim()?.takeIf { it.isNotBlank() }
+        ?: throw IllegalStateException("Gemini returned an empty response.")
+    } catch (e: CancellationException) {
+      throw e
+    }
+  }
 }
+

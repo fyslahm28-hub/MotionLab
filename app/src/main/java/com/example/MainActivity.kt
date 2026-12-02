@@ -28,12 +28,14 @@ import androidx.credentials.CredentialManager
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.motionlab.data.DeveloperFirestoreRepository
 import com.example.motionlab.data.FirestoreRepository
 import com.example.motionlab.firebase.configureAppCheck
 import com.example.motionlab.firebase.signOutFromMotionLab
 import com.example.motionlab.service.*
 import com.example.motionlab.ui.screens.*
 import com.example.motionlab.ui.theme.*
+import com.example.motionlab.viewmodel.DeveloperViewModel
 import com.example.motionlab.viewmodel.MotionLabViewModel
 import com.example.motionlab.viewmodel.ScreenDestination
 import com.google.firebase.Firebase
@@ -83,6 +85,22 @@ fun MotionLabRootApp() {
   }
 }
 
+private data class SharedMotionLabServices(
+  val repo: FirestoreRepository,
+  val devRepo: DeveloperFirestoreRepository,
+  val gemini: GeminiAiService,
+  val tts: RealTtsEngine,
+  val audioPlayer: AudioPlaybackEngine,
+  val quality: QualityInspectorService,
+  val renderer: RealMp4Renderer,
+  val codeBridge: CodeBridgeService,
+  val keyVault: SecureKeyVault,
+  val llmClient: ExternalLlmClient,
+  val voiceClient: ExternalVoiceClient,
+  val mcpClient: McpClient,
+  val orchestrator: AgentOrchestratorService
+)
+
 @Composable
 private fun AuthenticatedMotionLabWorkspace(currentUserId: String) {
   val context = LocalContext.current
@@ -90,28 +108,74 @@ private fun AuthenticatedMotionLabWorkspace(currentUserId: String) {
   val scope = rememberCoroutineScope()
   val credentialManager = remember(context) { CredentialManager.create(context) }
 
+  val services = remember(currentUserId) {
+    val repo = FirestoreRepository(appContext)
+    val devRepo = DeveloperFirestoreRepository(appContext)
+    val gemini = GeminiAiService()
+    val tts = RealTtsEngine(appContext)
+    val audioPlayer = AudioPlaybackEngine()
+    val quality = QualityInspectorService()
+    val renderer = RealMp4Renderer(appContext)
+    val codeBridge = CodeBridgeService(gemini)
+    val keyVault = SecureKeyVault(appContext)
+    val llmClient = ExternalLlmClient(keyVault = keyVault, geminiAi = gemini)
+    val voiceClient = ExternalVoiceClient(appContext = appContext, keyVault = keyVault, localTtsEngine = tts)
+    val mcpClient = McpClient(keyVault = keyVault)
+    val orchestrator = AgentOrchestratorService(llmClient = llmClient, voiceClient = voiceClient, qualityInspector = quality)
+    SharedMotionLabServices(
+      repo = repo,
+      devRepo = devRepo,
+      gemini = gemini,
+      tts = tts,
+      audioPlayer = audioPlayer,
+      quality = quality,
+      renderer = renderer,
+      codeBridge = codeBridge,
+      keyVault = keyVault,
+      llmClient = llmClient,
+      voiceClient = voiceClient,
+      mcpClient = mcpClient,
+      orchestrator = orchestrator
+    )
+  }
+
   val viewModel: MotionLabViewModel = viewModel(
     key = currentUserId,
     factory = viewModelFactory {
       initializer {
-        val repo = FirestoreRepository(appContext)
-        val gemini = GeminiAiService()
-        val tts = RealTtsEngine(appContext)
-        val audioPlayer = AudioPlaybackEngine()
-        val quality = QualityInspectorService()
-        val renderer = RealMp4Renderer(appContext)
         MotionLabViewModel(
           appContext = appContext,
-          repository = repo,
-          geminiAi = gemini,
-          ttsEngine = tts,
-          audioPlayer = audioPlayer,
-          productionAgent = AiProductionAgentService(gemini, tts, quality),
-          audioSrtService = AudioSrtService(tts, gemini),
-          codeBridge = CodeBridgeService(gemini),
-          qualityInspector = quality,
-          exportRenderer = ExportRenderService(renderer),
+          repository = services.repo,
+          geminiAi = services.gemini,
+          ttsEngine = services.tts,
+          audioPlayer = services.audioPlayer,
+          productionAgent = AiProductionAgentService(services.gemini, services.tts, services.quality),
+          audioSrtService = AudioSrtService(services.tts, services.gemini),
+          codeBridge = services.codeBridge,
+          qualityInspector = services.quality,
+          exportRenderer = ExportRenderService(services.renderer),
           licenseService = LicenseService()
+        )
+      }
+    }
+  )
+
+  val devViewModel: DeveloperViewModel = viewModel(
+    key = "dev_$currentUserId",
+    factory = viewModelFactory {
+      initializer {
+        DeveloperViewModel(
+          appContext = appContext,
+          devRepo = services.devRepo,
+          coreRepo = services.repo,
+          keyVault = services.keyVault,
+          llmClient = services.llmClient,
+          voiceClient = services.voiceClient,
+          mcpClient = services.mcpClient,
+          orchestrator = services.orchestrator,
+          codeBridge = services.codeBridge,
+          qualityInspector = services.quality,
+          audioPlayer = services.audioPlayer
         )
       }
     }
@@ -119,6 +183,7 @@ private fun AuthenticatedMotionLabWorkspace(currentUserId: String) {
 
   val currentScreen by viewModel.currentScreen.collectAsState()
   val snackbarMessage by viewModel.snackbarMessage.collectAsState()
+  val devBanner by devViewModel.statusBanner.collectAsState()
   val firestoreError by viewModel.firestoreError.collectAsState()
   val snackbarHostState = remember { SnackbarHostState() }
 
@@ -127,6 +192,14 @@ private fun AuthenticatedMotionLabWorkspace(currentUserId: String) {
     if (msg != null) {
       snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short)
       viewModel.clearSnackbar()
+    }
+  }
+
+  LaunchedEffect(devBanner) {
+    val msg = devBanner
+    if (msg != null) {
+      snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short)
+      devViewModel.clearBanner()
     }
   }
 
@@ -197,6 +270,15 @@ private fun AuthenticatedMotionLabWorkspace(currentUserId: String) {
               )
             }
           )
+          ScreenDestination.DEVELOPER_MODE_HUB -> DeveloperModeHubScreen(viewModel = viewModel, devViewModel = devViewModel)
+          ScreenDestination.CLAUDE_STUDIO -> ClaudeStudioScreen(viewModel = viewModel, devViewModel = devViewModel)
+          ScreenDestination.THIRD_PARTY_SYSTEM -> ThirdPartySystemScreen(viewModel = viewModel, devViewModel = devViewModel)
+          ScreenDestination.EXTERNAL_VOICE_STUDIO -> ExternalVoiceStudioScreen(viewModel = viewModel, devViewModel = devViewModel)
+          ScreenDestination.VOICE_AUDIO_RESULT -> VoiceAudioResultScreen(viewModel = viewModel, devViewModel = devViewModel)
+          ScreenDestination.AGENT_MANAGEMENT -> AgentManagementScreen(viewModel = viewModel, devViewModel = devViewModel)
+          ScreenDestination.DEV_CODE_TOOLS -> CodeDevToolsScreen(viewModel = viewModel, devViewModel = devViewModel)
+          ScreenDestination.MCP_INTEGRATIONS -> McpIntegrationsScreen(viewModel = viewModel, devViewModel = devViewModel)
+          ScreenDestination.API_KEY_MANAGEMENT -> ApiKeyManagementScreen(viewModel = viewModel, devViewModel = devViewModel)
         }
       }
     }

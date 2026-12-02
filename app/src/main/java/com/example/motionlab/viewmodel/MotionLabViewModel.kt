@@ -27,7 +27,17 @@ enum class ScreenDestination {
   AI_CODE_BRIDGE,
   ASSET_LIBRARY,
   TEMPLATES,
-  ADMIN_LICENSE
+  ADMIN_LICENSE,
+  // Developer Mode & Connected Systems
+  DEVELOPER_MODE_HUB,
+  CLAUDE_STUDIO,
+  THIRD_PARTY_SYSTEM,
+  EXTERNAL_VOICE_STUDIO,
+  VOICE_AUDIO_RESULT,
+  AGENT_MANAGEMENT,
+  DEV_CODE_TOOLS,
+  MCP_INTEGRATIONS,
+  API_KEY_MANAGEMENT
 }
 
 enum class ActiveEditorTool {
@@ -1276,6 +1286,69 @@ class MotionLabViewModel(
       )
       if (res.isFailure) showSnackbar("Update failed: ${res.exceptionOrNull()?.localizedMessage}")
     }
+  }
+
+  // ------------------------------------------------------------------
+  // Unified Bridge Hooks for Developer Mode, External Voice & Agents
+  // ------------------------------------------------------------------
+  fun attachExternalVoiceToProject(asset: GeneratedVoiceAsset, replaceExistingVoiceover: Boolean = false) {
+    val file = File(asset.filePath)
+    if (!file.exists()) {
+      showSnackbar("Audio file not found on device.")
+      return
+    }
+    val waveform = MediaImportHelper.extractWaveformPoints(file)
+    val track = AudioTrackItem(
+      id = "aud_ext_${System.currentTimeMillis()}",
+      name = "${asset.providerName}: ${asset.voiceName}".take(36),
+      category = "VOICEOVER",
+      durationMs = asset.durationMs.coerceAtLeast(1000L),
+      startOffsetMs = 0L,
+      volume = 1.0f,
+      audioUri = asset.filePath,
+      waveformPoints = waveform
+    )
+    applyEngineEdit {
+      val updatedTracks = if (replaceExistingVoiceover) {
+        currentProject.audioTracks.filterNot { it.category.equals("VOICEOVER", ignoreCase = true) } + track
+      } else {
+        currentProject.audioTracks + track
+      }
+      applyExternalMutation(currentProject.copy(audioTracks = updatedTracks))
+    }
+    showSnackbar(
+      if (replaceExistingVoiceover) "Replaced narration track with ${asset.providerName} audio!"
+      else "Imported ${asset.providerName} audio into project timeline!"
+    )
+  }
+
+  fun transferAgentOutputAsSubtitles(text: String, speaker: String = "AI Agent") {
+    val words = text.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+    if (words.isEmpty()) return
+    val chunks = words.chunked(9).take(40)
+    val perChunkMs = 2600L
+    val subs = chunks.mapIndexed { idx, chunk ->
+      val start = idx * perChunkMs
+      SubtitleItem(
+        id = "sub_ag_${System.currentTimeMillis()}_$idx",
+        index = idx + 1,
+        startMs = start,
+        endMs = start + perChunkMs - 100L,
+        text = chunk.joinToString(" "),
+        speaker = speaker.take(40)
+      )
+    }
+    applyEngineEdit { replaceSubtitles(subs) }
+    showSnackbar("Transferred ${subs.size} caption lines into '${_activeProject.value.title}'")
+  }
+
+  fun acceptOrchestratedProject(project: MotionLabProject, openEditor: Boolean = true) {
+    loadProjectIntoEditor(project, navigate = openEditor)
+    saveActiveProjectToCloud(forceCreate = true)
+    viewModelScope.launch {
+      repository.logAuditEvent("AGENT_ORCHESTRATION", "Created '${project.title}' via Internal Agent Orchestrator")
+    }
+    showSnackbar("Project '${project.title}' assembled & synced to Firestore!")
   }
 
   fun prepareForSignOut() {

@@ -3,6 +3,7 @@ package com.example.motionlab.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -14,6 +15,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -124,6 +126,62 @@ fun AdminLicenseScreen(
                 fontSize = 12.sp
               )
             }
+          }
+        }
+      }
+
+      // 1b. Settings -> Developer Mode Entry Card
+      item {
+        Surface(
+          shape = RoundedCornerShape(16.dp),
+          color = MotionLabElevated,
+          modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MotionLabAccent.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(16.dp))
+            .clickable { viewModel.navigateTo(ScreenDestination.DEVELOPER_MODE_HUB) }
+            .testTag("settings_developer_mode_card")
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            Box(
+              modifier = Modifier
+                .size(44.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(MotionLabPrimary.copy(alpha = 0.22f))
+                .border(1.dp, MotionLabAccent.copy(alpha = 0.4f), RoundedCornerShape(12.dp)),
+              contentAlignment = Alignment.Center
+            ) {
+              Icon(
+                imageVector = Icons.Filled.Code,
+                contentDescription = "Developer Mode",
+                tint = MotionLabAccent,
+                modifier = Modifier.size(22.dp)
+              )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "Developer Mode",
+                color = MotionLabTextMain,
+                fontWeight = FontWeight.Bold,
+                fontSize = 15.sp
+              )
+              Text(
+                text = "Claude Studio, Third-Party Agents, Voice API, MCP & Key Vault",
+                color = MotionLabTextSecondary,
+                fontSize = 11.sp
+              )
+            }
+            Icon(
+              imageVector = Icons.Filled.ChevronRight,
+              contentDescription = "Open Developer Mode",
+              tint = MotionLabAccent
+            )
           }
         }
       }

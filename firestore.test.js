@@ -406,3 +406,60 @@ test("Audit logs allow scoped owner queries, admin full queries, and reject upda
   await assertFails(logRef.update({ description: "Erased" }));
   await assertFails(adminDb.collection("auditLogs").doc("log_001").delete());
 });
+
+// 6. Developer Mode Non-Secret Configs & Strict Secret Rejection
+test("DevItems allows owner CRUD, blocks cross-user access, and rejects secret fields", async () => {
+  const aliceDb = testEnv
+    .authenticatedContext(ALICE_UID, { email: "alice@example.com", email_verified: true })
+    .firestore();
+  const bobDb = testEnv
+    .authenticatedContext(BOB_UID, { email: "bob@example.com", email_verified: true })
+    .firestore();
+
+  const itemRef = aliceDb.collection("users").doc(ALICE_UID).collection("devItems").doc("prov_anthropic");
+  await assertSucceeds(
+    itemRef.set({
+      userId: ALICE_UID,
+      itemType: "AI_PROVIDER",
+      title: "Anthropic Claude",
+      payloadJson: JSON.stringify({ protocol: "ANTHROPIC", baseUrl: "https://api.anthropic.com", vaultKeyId: "vault_anthropic" }),
+      createdAt: pastDate(2000),
+      updatedAt: pastDate(2000),
+    })
+  );
+
+  // Owner update succeeds when itemType & createdAt unchanged
+  await assertSucceeds(
+    itemRef.update({
+      title: "Anthropic Claude Studio",
+      updatedAt: pastDate(1000),
+    })
+  );
+
+  // Reject any document containing an apiKey field
+  await assertFails(
+    aliceDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("devItems")
+      .doc("bad_secret_doc")
+      .set({
+        userId: ALICE_UID,
+        itemType: "AI_PROVIDER",
+        title: "Leaked",
+        payloadJson: "{}",
+        apiKey: "sk-ant-should-never-be-stored",
+        createdAt: pastDate(1000),
+        updatedAt: pastDate(1000),
+      })
+  );
+
+  // Cross-user read & write denied
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("devItems").doc("prov_anthropic").get()
+  );
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("devItems").doc("prov_anthropic").delete()
+  );
+});
+

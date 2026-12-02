@@ -1,0 +1,1210 @@
+package com.example.motionlab.viewmodel
+
+import android.content.Context
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.motionlab.data.DeveloperFirestoreRepository
+import com.example.motionlab.data.FirestoreRepository
+import com.example.motionlab.model.*
+import com.example.motionlab.service.*
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+
+/**
+ * Dedicated ViewModel for MOTIONLAB AI Developer Mode:
+ * - Claude Studio (Anthropic API, Claude Code bridge, Claude.ai clipboard workflow)
+ * - Third-Party System (External Agents & Chat, Providers & Models, Voice API Providers, MCP, Permissions, Usage)
+ * - External Voice Studio & Audio Result
+ * - Internal Agent Management & Multi-Agent Orchestrator
+ * - Code Editor & Developer Tools (Diff Viewer, Test Runner, Debug Console)
+ * - MCP & Tool Permissions
+ * - Encrypted API Key Vault & Cost Management
+ */
+class DeveloperViewModel(
+  private val appContext: Context,
+  private val devRepo: DeveloperFirestoreRepository,
+  private val coreRepo: FirestoreRepository,
+  val keyVault: SecureKeyVault,
+  val llmClient: ExternalLlmClient,
+  val voiceClient: ExternalVoiceClient,
+  val mcpClient: McpClient,
+  val orchestrator: AgentOrchestratorService,
+  val codeBridge: CodeBridgeService,
+  val qualityInspector: QualityInspectorService,
+  val audioPlayer: AudioPlaybackEngine
+) : ViewModel() {
+
+  // ------------------------------------------------------------------
+  // Core Developer Workspace State
+  // ------------------------------------------------------------------
+  private val _aiProviders = MutableStateFlow(defaultAiProviders())
+  val aiProviders: StateFlow<List<ExternalAiProvider>> = _aiProviders.asStateFlow()
+
+  private val _voiceProviders = MutableStateFlow(defaultVoiceProviders())
+  val voiceProviders: StateFlow<List<VoiceProviderConfig>> = _voiceProviders.asStateFlow()
+
+  private val _externalAgents = MutableStateFlow(defaultExternalAgents())
+  val externalAgents: StateFlow<List<ExternalConnectedAgent>> = _externalAgents.asStateFlow()
+
+  private val _internalAgents = MutableStateFlow(defaultInternalAgents())
+  val internalAgents: StateFlow<List<InternalAgentConfig>> = _internalAgents.asStateFlow()
+
+  private val _mcpServers = MutableStateFlow<List<McpServerConfig>>(emptyList())
+  val mcpServers: StateFlow<List<McpServerConfig>> = _mcpServers.asStateFlow()
+
+  private val _chatMessages = MutableStateFlow<List<AgentChatMessage>>(emptyList())
+  val chatMessages: StateFlow<List<AgentChatMessage>> = _chatMessages.asStateFlow()
+
+  private val _voiceHistory = MutableStateFlow<List<GeneratedVoiceAsset>>(emptyList())
+  val voiceHistory: StateFlow<List<GeneratedVoiceAsset>> = _voiceHistory.asStateFlow()
+
+  private val _latestVoiceResult = MutableStateFlow<GeneratedVoiceAsset?>(null)
+  val latestVoiceResult: StateFlow<GeneratedVoiceAsset?> = _latestVoiceResult.asStateFlow()
+
+  private val _diagnostics = MutableStateFlow<List<ApiDiagnosticEvent>>(emptyList())
+  val diagnostics: StateFlow<List<ApiDiagnosticEvent>> = _diagnostics.asStateFlow()
+
+  private val _agentExecutionLogs = MutableStateFlow<List<AgentExecutionLog>>(emptyList())
+  val agentExecutionLogs: StateFlow<List<AgentExecutionLog>> = _agentExecutionLogs.asStateFlow()
+
+  private val _vaultEntries = MutableStateFlow<List<VaultKeyMetadata>>(emptyList())
+  val vaultEntries: StateFlow<List<VaultKeyMetadata>> = _vaultEntries.asStateFlow()
+
+  // Cost protection: always require confirmation before billable 3P API calls unless user disables
+  private val _requireBillableConfirmation = MutableStateFlow(true)
+  val requireBillableConfirmation: StateFlow<Boolean> = _requireBillableConfirmation.asStateFlow()
+
+  // Active Chat / Claude / Voice / Orchestrator / Code Tools UI state
+  private val _activeExternalAgentId = MutableStateFlow<String?>(null)
+  val activeExternalAgentId: StateFlow<String?> = _activeExternalAgentId.asStateFlow()
+
+  private val _claudeMode = MutableStateFlow(ClaudeConnectionMode.ANTHROPIC_API)
+  val claudeMode: StateFlow<ClaudeConnectionMode> = _claudeMode.asStateFlow()
+
+  private val _clipboardPreviewCode = MutableStateFlow<String?>(null)
+  val clipboardPreviewCode: StateFlow<String?> = _clipboardPreviewCode.asStateFlow()
+
+  private val _isBusy = MutableStateFlow(false)
+  val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
+
+  private val _busyLabel = MutableStateFlow("")
+  val busyLabel: StateFlow<String> = _busyLabel.asStateFlow()
+
+  private val _orchestratorState = MutableStateFlow(OrchestratorRunState())
+  val orchestratorState: StateFlow<OrchestratorRunState> = _orchestratorState.asStateFlow()
+
+  private val _devCodeBaseline = MutableStateFlow(codeBridge.getSampleRemotionCode())
+  val devCodeBaseline: StateFlow<String> = _devCodeBaseline.asStateFlow()
+
+  private val _devConsoleLogs = MutableStateFlow<List<String>>(
+    listOf("[MOTIONLAB DevTools] Console initialized. Sandbox ready.")
+  )
+  val devConsoleLogs: StateFlow<List<String>> = _devConsoleLogs.asStateFlow()
+
+  private val _statusBanner = MutableStateFlow<String?>(null)
+  val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
+
+  init {
+    refreshVaultEntries()
+    observeDeveloperWorkspace()
+  }
+
+  private fun observeDeveloperWorkspace() {
+    viewModelScope.launch {
+      devRepo.observeWorkspace()
+        .catch { err ->
+          val fsErr = generateSequence(err) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+          if (fsErr == null && err is CancellationException) throw err
+          appendConsole("[Firestore Sync] ${fsErr?.localizedMessage ?: err.localizedMessage ?: "Sync error"}")
+        }
+        .collect { snap ->
+          if (snap.aiProviders.isNotEmpty()) {
+            _aiProviders.value = mergeDefaults(defaultAiProviders(), snap.aiProviders) { it.id }
+          }
+          if (snap.voiceProviders.isNotEmpty()) {
+            _voiceProviders.value = mergeDefaults(defaultVoiceProviders(), snap.voiceProviders) { it.id }
+          }
+          if (snap.externalAgents.isNotEmpty()) {
+            _externalAgents.value = snap.externalAgents
+          }
+          if (snap.internalAgents.isNotEmpty()) {
+            _internalAgents.value = mergeDefaults(defaultInternalAgents(), snap.internalAgents) { it.id }
+          }
+          _mcpServers.value = snap.mcpServers
+          _chatMessages.value = snap.chatMessages
+          _voiceHistory.value = snap.voiceGenerations
+          refreshVaultEntries()
+        }
+    }
+  }
+
+  private fun <T> mergeDefaults(defaults: List<T>, remote: List<T>, idOf: (T) -> String): List<T> {
+    val remoteMap = remote.associateBy(idOf)
+    val merged = defaults.map { d -> remoteMap[idOf(d)] ?: d }.toMutableList()
+    val defaultIds = defaults.map(idOf).toSet()
+    remote.filter { idOf(it) !in defaultIds }.forEach { merged.add(it) }
+    return merged
+  }
+
+  fun showBanner(msg: String) {
+    _statusBanner.value = msg
+    appendConsole("[Status] $msg")
+  }
+
+  fun clearBanner() {
+    _statusBanner.value = null
+  }
+
+  fun appendConsole(line: String) {
+    _devConsoleLogs.value = (listOf(line) + _devConsoleLogs.value).take(80)
+  }
+
+  fun setRequireBillableConfirmation(enabled: Boolean) {
+    _requireBillableConfirmation.value = enabled
+  }
+
+  fun refreshVaultEntries() {
+    _vaultEntries.value = keyVault.listStoredEntries()
+  }
+
+  fun getKeyMask(vaultKeyId: String): String = keyVault.getMaskedPreview(vaultKeyId)
+
+  fun hasStoredKey(vaultKeyId: String): Boolean = keyVault.hasKey(vaultKeyId)
+
+  // ------------------------------------------------------------------
+  // 1. Encrypted API Key Vault Management
+  // ------------------------------------------------------------------
+  fun saveVaultApiKey(vaultKeyId: String, rawSecret: String, label: String) {
+    val cleanSecret = rawSecret.trim()
+    if (cleanSecret.length < 4) {
+      showBanner("API key is too short (minimum 4 characters).")
+      return
+    }
+    val ok = keyVault.storeKey(vaultKeyId, cleanSecret, label)
+    refreshVaultEntries()
+    if (ok) {
+      // Update matching provider connection status from NOT_CONFIGURED -> UNTESTED
+      _aiProviders.value = _aiProviders.value.map {
+        if (it.vaultKeyId == vaultKeyId && it.connectionStatus == ConnectionStatus.NOT_CONFIGURED) {
+          it.copy(connectionStatus = ConnectionStatus.UNTESTED)
+        } else it
+      }
+      _voiceProviders.value = _voiceProviders.value.map {
+        if (it.vaultKeyId == vaultKeyId && it.connectionStatus == ConnectionStatus.NOT_CONFIGURED) {
+          it.copy(connectionStatus = ConnectionStatus.UNTESTED)
+        } else it
+      }
+      showBanner("Encrypted API key saved locally in Android Keystore for $label")
+    } else {
+      showBanner("Failed to encrypt key in Android Keystore.")
+    }
+  }
+
+  fun deleteVaultApiKey(vaultKeyId: String) {
+    keyVault.deleteKey(vaultKeyId)
+    refreshVaultEntries()
+    _aiProviders.value = _aiProviders.value.map {
+      if (it.vaultKeyId == vaultKeyId) it.copy(connectionStatus = ConnectionStatus.NOT_CONFIGURED) else it
+    }
+    _voiceProviders.value = _voiceProviders.value.map {
+      if (it.vaultKeyId == vaultKeyId) it.copy(connectionStatus = ConnectionStatus.NOT_CONFIGURED, canUseVoiceCloning = false) else it
+    }
+    showBanner("Removed encrypted key from device vault.")
+  }
+
+  // ------------------------------------------------------------------
+  // 2. AI Providers & Model Discovery / Manual Registration
+  // ------------------------------------------------------------------
+  fun upsertAiProvider(provider: ExternalAiProvider, rawApiKey: String? = null) {
+    val vaultId = provider.vaultKeyId.ifBlank { "vault_ai_${provider.id}" }
+    if (!rawApiKey.isNullOrBlank()) {
+      keyVault.storeKey(vaultId, rawApiKey.trim(), provider.name)
+      refreshVaultEntries()
+    }
+    val finalStatus = when {
+      !provider.enabled -> ConnectionStatus.DISABLED
+      provider.protocol == LlmProtocol.FIREBASE_GEMINI -> ConnectionStatus.CONNECTED
+      provider.authMethod == AuthMethod.NONE -> ConnectionStatus.UNTESTED
+      keyVault.hasKey(vaultId) -> if (provider.connectionStatus == ConnectionStatus.CONNECTED) ConnectionStatus.CONNECTED else ConnectionStatus.UNTESTED
+      else -> ConnectionStatus.NOT_CONFIGURED
+    }
+    val saved = provider.copy(
+      vaultKeyId = vaultId,
+      connectionStatus = finalStatus,
+      updatedAt = System.currentTimeMillis()
+    )
+    _aiProviders.value = (_aiProviders.value.filterNot { it.id == saved.id } + saved)
+    viewModelScope.launch {
+      devRepo.saveAiProvider(saved)
+      showBanner("Saved AI provider '${saved.name}'")
+    }
+  }
+
+  fun deleteAiProvider(providerId: String) {
+    val target = _aiProviders.value.firstOrNull { it.id == providerId } ?: return
+    if (target.isBuiltIn) {
+      showBanner("Built-in Firebase AI Logic provider cannot be deleted; you can disable it instead.")
+      return
+    }
+    keyVault.deleteKey(target.vaultKeyId)
+    refreshVaultEntries()
+    _aiProviders.value = _aiProviders.value.filterNot { it.id == providerId }
+    viewModelScope.launch {
+      devRepo.deleteDevItem(providerId)
+      showBanner("Deleted provider '${target.name}'")
+    }
+  }
+
+  fun toggleAiProviderEnabled(providerId: String, enabled: Boolean) {
+    val target = _aiProviders.value.firstOrNull { it.id == providerId } ?: return
+    val updated = target.copy(
+      enabled = enabled,
+      connectionStatus = if (!enabled) ConnectionStatus.DISABLED else if (target.isBuiltIn) ConnectionStatus.CONNECTED else ConnectionStatus.UNTESTED
+    )
+    upsertAiProvider(updated)
+  }
+
+  fun registerManualModel(providerId: String, modelId: String) {
+    val clean = modelId.trim()
+    if (clean.isBlank()) return
+    val target = _aiProviders.value.firstOrNull { it.id == providerId } ?: return
+    val updated = target.copy(
+      manualModels = (target.manualModels + clean).distinct(),
+      selectedModel = target.selectedModel.ifBlank { clean }
+    )
+    upsertAiProvider(updated)
+    showBanner("Registered manual model '$clean' on ${target.name}")
+  }
+
+  fun testAiProviderConnection(providerId: String) {
+    val target = _aiProviders.value.firstOrNull { it.id == providerId } ?: return
+    viewModelScope.launch {
+      _isBusy.value = true
+      _busyLabel.value = "Testing ${target.name}..."
+      val res = llmClient.testConnectionAndDiscoverModels(target)
+      _isBusy.value = false
+      _busyLabel.value = ""
+
+      recordDiagnostic(
+        source = target.name,
+        endpoint = llmClient.resolveModelsEndpoint(target.baseUrl, target.protocol),
+        httpStatus = res.httpStatus,
+        latencyMs = res.latencyMs,
+        success = res.success,
+        summary = res.message
+      )
+
+      val updated = target.copy(
+        connectionStatus = if (res.success) ConnectionStatus.CONNECTED else ConnectionStatus.FAILED,
+        discoveredModels = if (res.discoveredModels.isNotEmpty()) res.discoveredModels else target.discoveredModels,
+        selectedModel = target.selectedModel.ifBlank { res.discoveredModels.firstOrNull().orEmpty() },
+        lastLatencyMs = res.latencyMs,
+        lastError = if (res.success) "" else res.message,
+        usageInfo = res.usageNote.ifBlank { target.usageInfo },
+        updatedAt = System.currentTimeMillis()
+      )
+      _aiProviders.value = _aiProviders.value.map { if (it.id == updated.id) updated else it }
+      devRepo.saveAiProvider(updated)
+      showBanner(res.message)
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 3. Third-Party External Agents & Chat Workspace
+  // ------------------------------------------------------------------
+  fun selectExternalAgent(agentId: String?) {
+    _activeExternalAgentId.value = agentId
+  }
+
+  fun upsertExternalAgent(agent: ExternalConnectedAgent) {
+    _externalAgents.value = (_externalAgents.value.filterNot { it.id == agent.id } + agent)
+    viewModelScope.launch {
+      devRepo.saveExternalAgent(agent)
+      showBanner("Saved external agent '${agent.name}'")
+    }
+  }
+
+  fun toggleExternalAgentEnabled(agentId: String, enabled: Boolean) {
+    val target = _externalAgents.value.firstOrNull { it.id == agentId } ?: return
+    upsertExternalAgent(target.copy(enabled = enabled))
+  }
+
+  fun deleteExternalAgent(agentId: String) {
+    _externalAgents.value = _externalAgents.value.filterNot { it.id == agentId }
+    if (_activeExternalAgentId.value == agentId) _activeExternalAgentId.value = null
+    viewModelScope.launch {
+      devRepo.deleteDevItem(agentId)
+      showBanner("Removed external agent.")
+    }
+  }
+
+  fun sendExternalAgentMessage(
+    threadId: String,
+    providerId: String,
+    modelId: String,
+    systemPrompt: String,
+    userText: String,
+    projectContextSummary: String = "",
+    taskType: String = "General",
+    attachmentName: String = "",
+    attachmentContent: String = ""
+  ) {
+    if (userText.trim().isBlank()) return
+    val provider = _aiProviders.value.firstOrNull { it.id == providerId }
+    if (provider == null || !provider.enabled) {
+      showBanner("Selected AI provider is unavailable or disabled.")
+      return
+    }
+    val chosenModel = modelId.ifBlank { provider.activeModel }
+
+    val userMsg = AgentChatMessage(
+      id = "msg_u_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(4)}",
+      threadId = threadId,
+      role = "user",
+      content = userText.trim(),
+      attachmentName = attachmentName,
+      attachmentContent = attachmentContent.take(8000),
+      providerName = provider.name,
+      modelId = chosenModel
+    )
+    _chatMessages.value = _chatMessages.value + userMsg
+
+    viewModelScope.launch {
+      devRepo.saveChatMessage(userMsg)
+      _isBusy.value = true
+      _busyLabel.value = "${provider.name} ($chosenModel) thinking..."
+
+      val threadHistory = _chatMessages.value
+        .filter { it.threadId == threadId && !it.isError }
+        .takeLast(10)
+        .map { msg ->
+          val fullContent = buildString {
+            append(msg.content)
+            if (msg.attachmentContent.isNotBlank()) {
+              append("\n\n[Attached File: ${msg.attachmentName}]\n${msg.attachmentContent.take(6000)}")
+            }
+          }
+          msg.role to fullContent
+        }
+
+      val enrichedSystem = buildString {
+        appendLine(systemPrompt.ifBlank { "You are a helpful AI studio assistant for MOTIONLAB AI." })
+        appendLine("Current Task Mode: $taskType")
+        if (projectContextSummary.isNotBlank()) {
+          appendLine("Active MOTIONLAB AI Project Context:")
+          appendLine(projectContextSummary)
+        }
+      }
+
+      val res = llmClient.sendChatCompletion(
+        provider = provider,
+        modelId = chosenModel,
+        systemPrompt = enrichedSystem,
+        messages = threadHistory
+      )
+
+      _isBusy.value = false
+      _busyLabel.value = ""
+
+      recordDiagnostic(
+        source = provider.name,
+        endpoint = provider.baseUrl,
+        httpStatus = res.httpStatus,
+        latencyMs = res.latencyMs,
+        success = res.success,
+        summary = if (res.success) "Chat reply (${res.tokenUsage.ifBlank { "${res.text.length} chars" }})" else (res.error ?: "Failed")
+      )
+
+      val assistantMsg = AgentChatMessage(
+        id = "msg_a_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(4)}",
+        threadId = threadId,
+        role = "assistant",
+        content = if (res.success) res.text else "Error: ${res.error ?: "Request failed"}",
+        providerName = provider.name,
+        modelId = chosenModel,
+        latencyMs = res.latencyMs,
+        tokenUsage = res.tokenUsage,
+        isError = !res.success
+      )
+      _chatMessages.value = _chatMessages.value + assistantMsg
+      devRepo.saveChatMessage(assistantMsg)
+      if (!res.success) showBanner(res.error ?: "Agent request failed.")
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 4. Claude Studio Helpers (Context Export, Clipboard Preview, Code Extract)
+  // ------------------------------------------------------------------
+  fun setClaudeMode(mode: ClaudeConnectionMode) {
+    _claudeMode.value = mode
+  }
+
+  fun setClipboardPreview(text: String?) {
+    _clipboardPreviewCode.value = text?.takeIf { it.isNotBlank() }
+  }
+
+  fun buildClaudeProjectContextPacket(project: MotionLabProject, currentCode: String): String {
+    return buildString {
+      appendLine("# MOTIONLAB AI — Project Context Packet")
+      appendLine("Project: ${project.title} (${project.aspectRatio.label}, ${project.resolution.label} @ ${project.fps}fps)")
+      appendLine("Duration: ${project.durationMs / 1000.0}s | Clips: ${project.videoClips.size} | Audio Tracks: ${project.audioTracks.size} | Subtitles: ${project.subtitles.size}")
+      if (project.scenes.isNotEmpty()) {
+        appendLine("\n## Scenes:")
+        project.scenes.forEach { s ->
+          appendLine("- Scene ${s.sceneNumber}: ${s.title} (${s.durationSec}s) — ${s.voiceoverScript.take(120)}")
+        }
+      }
+      if (currentCode.isNotBlank()) {
+        appendLine("\n## Active Composition Code:")
+        appendLine("```tsx")
+        appendLine(currentCode.take(4000))
+        appendLine("```")
+      }
+      appendLine("\nReturn clean Remotion TSX, MoviePy Python, or MotionLab DSL code without shell/OS calls.")
+    }
+  }
+
+  fun extractFirstCodeBlock(markdown: String): String {
+    val regex = Regex("""```[a-zA-Z0-9]*\n([\s\S]*?)```""")
+    return regex.find(markdown)?.groupValues?.getOrNull(1)?.trim() ?: markdown.trim()
+  }
+
+  // ------------------------------------------------------------------
+  // 5. Voice API Providers & External Voice Studio
+  // ------------------------------------------------------------------
+  fun upsertVoiceProvider(config: VoiceProviderConfig, rawApiKey: String? = null) {
+    val vaultId = config.vaultKeyId.ifBlank { "vault_voice_${config.id}" }
+    if (!rawApiKey.isNullOrBlank()) {
+      keyVault.storeKey(vaultId, rawApiKey.trim(), config.name)
+      refreshVaultEntries()
+    }
+    val status = when {
+      !config.enabled -> ConnectionStatus.DISABLED
+      config.type == VoiceProviderType.ANDROID_LOCAL_TTS -> ConnectionStatus.CONNECTED
+      config.authMethod == AuthMethod.NONE -> ConnectionStatus.UNTESTED
+      keyVault.hasKey(vaultId) -> if (config.connectionStatus == ConnectionStatus.CONNECTED) ConnectionStatus.CONNECTED else ConnectionStatus.UNTESTED
+      else -> ConnectionStatus.NOT_CONFIGURED
+    }
+    val saved = config.copy(vaultKeyId = vaultId, connectionStatus = status, updatedAt = System.currentTimeMillis())
+    _voiceProviders.value = (_voiceProviders.value.filterNot { it.id == saved.id } + saved)
+    viewModelScope.launch {
+      devRepo.saveVoiceProvider(saved)
+      showBanner("Saved voice provider '${saved.name}'")
+    }
+  }
+
+  fun deleteVoiceProvider(providerId: String) {
+    val target = _voiceProviders.value.firstOrNull { it.id == providerId } ?: return
+    if (target.type == VoiceProviderType.ANDROID_LOCAL_TTS) {
+      showBanner("Built-in On-Device Android TTS cannot be deleted.")
+      return
+    }
+    keyVault.deleteKey(target.vaultKeyId)
+    refreshVaultEntries()
+    _voiceProviders.value = _voiceProviders.value.filterNot { it.id == providerId }
+    viewModelScope.launch {
+      devRepo.deleteDevItem(providerId)
+      showBanner("Deleted voice provider '${target.name}'")
+    }
+  }
+
+  fun testVoiceProviderConnection(providerId: String) {
+    val target = _voiceProviders.value.firstOrNull { it.id == providerId } ?: return
+    viewModelScope.launch {
+      _isBusy.value = true
+      _busyLabel.value = "Testing ${target.name}..."
+      val res = voiceClient.testConnection(target)
+      _isBusy.value = false
+      _busyLabel.value = ""
+
+      recordDiagnostic(
+        source = target.name,
+        endpoint = target.baseUrl.ifBlank { target.type.defaultBaseUrl },
+        httpStatus = res.httpStatus,
+        latencyMs = res.latencyMs,
+        success = res.success,
+        summary = res.message
+      )
+
+      val updated = target.copy(
+        connectionStatus = if (res.success) ConnectionStatus.CONNECTED else ConnectionStatus.FAILED,
+        discoveredVoices = if (res.voices.isNotEmpty()) res.voices else target.discoveredVoices,
+        selectedVoiceId = target.selectedVoiceId.ifBlank { res.voices.firstOrNull()?.voiceId.orEmpty() },
+        quotaSummary = res.quotaSummary,
+        canUseVoiceCloning = res.canUseVoiceCloning,
+        lastError = if (res.success) "" else res.message,
+        updatedAt = System.currentTimeMillis()
+      )
+      _voiceProviders.value = _voiceProviders.value.map { if (it.id == updated.id) updated else it }
+      devRepo.saveVoiceProvider(updated)
+      showBanner(res.message)
+    }
+  }
+
+  fun generateExternalVoiceAudio(
+    providerId: String,
+    text: String,
+    voiceId: String,
+    voiceName: String,
+    modelId: String,
+    params: VoiceGenerationParams,
+    onSuccessNavigateResult: () -> Unit = {}
+  ) {
+    val target = _voiceProviders.value.firstOrNull { it.id == providerId }
+    if (target == null) {
+      showBanner("Voice provider not found.")
+      return
+    }
+    viewModelScope.launch {
+      _isBusy.value = true
+      _busyLabel.value = "Generating audio via ${target.name}..."
+      val started = System.currentTimeMillis()
+      val res = voiceClient.generateSpeech(target, text, voiceId, voiceName, modelId, params)
+      val elapsed = System.currentTimeMillis() - started
+      _isBusy.value = false
+      _busyLabel.value = ""
+
+      recordDiagnostic(
+        source = target.name,
+        endpoint = "${target.baseUrl.ifBlank { target.type.defaultBaseUrl }} (TTS)",
+        httpStatus = if (res.isSuccess) 200 else 0,
+        latencyMs = elapsed,
+        success = res.isSuccess,
+        summary = res.fold(
+          onSuccess = { "Generated ${it.format} (${it.durationMs / 1000}s, ${it.characterCount} chars)" },
+          onFailure = { it.localizedMessage ?: "Generation failed" }
+        )
+      )
+
+      if (res.isSuccess) {
+        val asset = res.getOrThrow()
+        _latestVoiceResult.value = asset
+        _voiceHistory.value = listOf(asset) + _voiceHistory.value
+        devRepo.saveVoiceGeneration(asset)
+        coreRepo.saveAsset(
+          title = "${asset.providerName} - ${asset.voiceName}.${asset.format.lowercase()}",
+          assetType = AssetType.VOICEOVER,
+          folder = "External Voice",
+          format = asset.format,
+          durationMs = asset.durationMs,
+          sizeBytes = asset.sizeBytes,
+          localUri = asset.filePath,
+          mimeType = if (asset.format.equals("WAV", ignoreCase = true)) "audio/wav" else "audio/mpeg"
+        )
+        showBanner("Audio generated (${asset.durationMs / 1000}s ${asset.format})")
+        onSuccessNavigateResult()
+      } else {
+        showBanner(res.exceptionOrNull()?.localizedMessage ?: "Voice generation failed.")
+      }
+    }
+  }
+
+  fun cloneVoiceWithSample(
+    providerId: String,
+    voiceName: String,
+    description: String,
+    sampleUri: Uri
+  ) {
+    val target = _voiceProviders.value.firstOrNull { it.id == providerId } ?: return
+    viewModelScope.launch {
+      _isBusy.value = true
+      _busyLabel.value = "Cloning voice via ${target.name}..."
+      val copyRes = MediaImportHelper.persistMediaFromUri(appContext, sampleUri, subDir = "voice_samples")
+      if (copyRes.isFailure) {
+        _isBusy.value = false
+        showBanner("Failed to read audio sample: ${copyRes.exceptionOrNull()?.localizedMessage}")
+        return@launch
+      }
+      val sampleFile = copyRes.getOrThrow().file
+      val cloneRes = voiceClient.cloneVoice(target, voiceName, description, sampleFile)
+      _isBusy.value = false
+      _busyLabel.value = ""
+
+      if (cloneRes.isSuccess) {
+        val entry = cloneRes.getOrThrow()
+        val updated = target.copy(
+          discoveredVoices = listOf(entry) + target.discoveredVoices,
+          selectedVoiceId = entry.voiceId
+        )
+        _voiceProviders.value = _voiceProviders.value.map { if (it.id == updated.id) updated else it }
+        devRepo.saveVoiceProvider(updated)
+        showBanner("Cloned voice '${entry.name}' added to ${target.name}!")
+      } else {
+        showBanner(cloneRes.exceptionOrNull()?.localizedMessage ?: "Voice cloning failed.")
+      }
+    }
+  }
+
+  fun selectVoiceResult(asset: GeneratedVoiceAsset) {
+    _latestVoiceResult.value = asset
+  }
+
+  fun exportAudioFileToUri(filePath: String, destinationUri: Uri) {
+    viewModelScope.launch {
+      try {
+        val src = File(filePath)
+        if (!src.exists()) {
+          showBanner("Audio file no longer exists on device.")
+          return@launch
+        }
+        appContext.contentResolver.openOutputStream(destinationUri)?.use { out ->
+          src.inputStream().use { input -> input.copyTo(out) }
+        }
+        showBanner("Downloaded audio (${src.length() / 1024} KB)")
+      } catch (e: Exception) {
+        showBanner("Download failed: ${e.localizedMessage}")
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 6. Internal Agent Management & Multi-Agent Orchestrator
+  // ------------------------------------------------------------------
+  fun upsertInternalAgent(agent: InternalAgentConfig) {
+    val updated = agent.copy(updatedAt = System.currentTimeMillis())
+    _internalAgents.value = (_internalAgents.value.filterNot { it.id == updated.id } + updated)
+    viewModelScope.launch {
+      devRepo.saveInternalAgent(updated)
+      showBanner("Saved internal agent '${updated.name}'")
+    }
+  }
+
+  fun toggleInternalAgentEnabled(agentId: String, enabled: Boolean) {
+    val target = _internalAgents.value.firstOrNull { it.id == agentId } ?: return
+    upsertInternalAgent(target.copy(enabled = enabled))
+  }
+
+  fun toggleInternalAgentPermission(agentId: String, permission: ToolPermission) {
+    val target = _internalAgents.value.firstOrNull { it.id == agentId } ?: return
+    val nextPerms = if (permission in target.permissions) target.permissions - permission else target.permissions + permission
+    upsertInternalAgent(target.copy(permissions = nextPerms))
+  }
+
+  fun deleteInternalAgent(agentId: String) {
+    _internalAgents.value = _internalAgents.value.filterNot { it.id == agentId }
+    viewModelScope.launch {
+      devRepo.deleteDevItem(agentId)
+      showBanner("Deleted internal agent.")
+    }
+  }
+
+  fun testInternalAgent(agentId: String, samplePrompt: String) {
+    val agent = _internalAgents.value.firstOrNull { it.id == agentId } ?: return
+    if (!agent.enabled) {
+      showBanner("${agent.name} is disabled. Enable it to test.")
+      return
+    }
+    val provider = _aiProviders.value.firstOrNull { it.id == agent.providerId && it.enabled }
+      ?: _aiProviders.value.firstOrNull { it.protocol == LlmProtocol.FIREBASE_GEMINI && it.enabled }
+    if (provider == null) {
+      showBanner("No enabled AI provider assigned to ${agent.name}.")
+      return
+    }
+    viewModelScope.launch {
+      _isBusy.value = true
+      _busyLabel.value = "Testing ${agent.name} via ${provider.name}..."
+      val res = llmClient.sendChatCompletion(
+        provider = provider,
+        modelId = agent.modelId,
+        systemPrompt = agent.systemInstructions,
+        messages = listOf("user" to samplePrompt.ifBlank { "Briefly describe how you assist inside MOTIONLAB AI." }),
+        maxTokens = 300
+      )
+      _isBusy.value = false
+      _busyLabel.value = ""
+
+      val log = AgentExecutionLog(
+        id = "alog_${System.currentTimeMillis()}",
+        agentId = agent.id,
+        agentName = agent.name,
+        action = "Agent Diagnostic Test",
+        providerUsed = provider.name,
+        status = if (res.success) "SUCCESS" else "FAILED",
+        detail = if (res.success) res.text.take(180) else (res.error ?: "Test failed"),
+        latencyMs = res.latencyMs
+      )
+      _agentExecutionLogs.value = (listOf(log) + _agentExecutionLogs.value).take(60)
+      val updated = agent.copy(
+        executionCount = agent.executionCount + 1,
+        lastRunSummary = log.detail.take(120)
+      )
+      upsertInternalAgent(updated)
+      showBanner(if (res.success) "${agent.name} responded in ${res.latencyMs}ms" else (res.error ?: "Agent test failed"))
+    }
+  }
+
+  fun startMultiAgentOrchestration(brief: CreativeBrief, voiceProviderId: String) {
+    val voiceProv = _voiceProviders.value.firstOrNull { it.id == voiceProviderId }
+      ?: _voiceProviders.value.first { it.type == VoiceProviderType.ANDROID_LOCAL_TTS }
+    viewModelScope.launch {
+      orchestrator.runPlanningAndScriptingStage(
+        brief = brief,
+        agents = _internalAgents.value,
+        providers = _aiProviders.value,
+        selectedVoiceProvider = voiceProv,
+        onProgress = { _orchestratorState.value = it },
+        onAuditLog = { log -> _agentExecutionLogs.value = (listOf(log) + _agentExecutionLogs.value).take(60) }
+      )
+    }
+  }
+
+  fun approveOrchestratorAndAssemble(
+    brief: CreativeBrief,
+    voiceProviderId: String,
+    voiceId: String,
+    voiceName: String,
+    voiceModelId: String,
+    voiceParams: VoiceGenerationParams,
+    billableApproved: Boolean,
+    onProjectAssembled: (MotionLabProject) -> Unit
+  ) {
+    val voiceProv = _voiceProviders.value.firstOrNull { it.id == voiceProviderId }
+      ?: _voiceProviders.value.first { it.type == VoiceProviderType.ANDROID_LOCAL_TTS }
+    viewModelScope.launch {
+      val result = orchestrator.runAssemblyAndQaStage(
+        currentState = _orchestratorState.value,
+        brief = brief,
+        agents = _internalAgents.value,
+        voiceProvider = voiceProv,
+        voiceId = voiceId,
+        voiceName = voiceName,
+        voiceModelId = voiceModelId,
+        voiceParams = voiceParams,
+        billableApproved = billableApproved,
+        onProgress = { _orchestratorState.value = it },
+        onAuditLog = { log -> _agentExecutionLogs.value = (listOf(log) + _agentExecutionLogs.value).take(60) }
+      )
+      result.assembledProject?.let { proj ->
+        onProjectAssembled(proj)
+      }
+    }
+  }
+
+  fun resetOrchestrator() {
+    _orchestratorState.value = OrchestratorRunState()
+  }
+
+  // ------------------------------------------------------------------
+  // 7. MCP Servers & Granular Permissions
+  // ------------------------------------------------------------------
+  fun upsertMcpServer(server: McpServerConfig, rawToken: String? = null) {
+    val vaultId = server.vaultKeyId.ifBlank { "vault_mcp_${server.id}" }
+    if (!rawToken.isNullOrBlank()) {
+      keyVault.storeKey(vaultId, rawToken.trim(), "MCP: ${server.name}")
+      refreshVaultEntries()
+    }
+    val saved = server.copy(vaultKeyId = vaultId, updatedAt = System.currentTimeMillis())
+    _mcpServers.value = (_mcpServers.value.filterNot { it.id == saved.id } + saved)
+    viewModelScope.launch {
+      devRepo.saveMcpServer(saved)
+      showBanner("Saved MCP server '${saved.name}'")
+    }
+  }
+
+  fun deleteMcpServer(serverId: String) {
+    val target = _mcpServers.value.firstOrNull { it.id == serverId } ?: return
+    keyVault.deleteKey(target.vaultKeyId)
+    refreshVaultEntries()
+    _mcpServers.value = _mcpServers.value.filterNot { it.id == serverId }
+    viewModelScope.launch {
+      devRepo.deleteDevItem(serverId)
+      showBanner("Removed MCP server '${target.name}'")
+    }
+  }
+
+  fun toggleMcpPermission(serverId: String, permission: ToolPermission) {
+    val target = _mcpServers.value.firstOrNull { it.id == serverId } ?: return
+    val next = if (permission in target.grantedPermissions) target.grantedPermissions - permission else target.grantedPermissions + permission
+    upsertMcpServer(target.copy(grantedPermissions = next))
+  }
+
+  fun testMcpServer(serverId: String) {
+    val target = _mcpServers.value.firstOrNull { it.id == serverId } ?: return
+    viewModelScope.launch {
+      _isBusy.value = true
+      _busyLabel.value = "Connecting MCP: ${target.name}..."
+      val res = mcpClient.testAndDiscoverTools(target)
+      _isBusy.value = false
+      _busyLabel.value = ""
+
+      recordDiagnostic(
+        source = "MCP: ${target.name}",
+        endpoint = target.serverUrl,
+        httpStatus = res.httpStatus,
+        latencyMs = res.latencyMs,
+        success = res.success,
+        summary = res.message
+      )
+
+      val updated = target.copy(
+        connectionStatus = if (res.success) ConnectionStatus.CONNECTED else ConnectionStatus.FAILED,
+        serverVersion = res.serverVersion,
+        discoveredTools = if (res.tools.isNotEmpty()) res.tools else target.discoveredTools,
+        lastError = if (res.success) "" else res.message,
+        updatedAt = System.currentTimeMillis()
+      )
+      _mcpServers.value = _mcpServers.value.map { if (it.id == updated.id) updated else it }
+      devRepo.saveMcpServer(updated)
+      showBanner(res.message)
+    }
+  }
+
+  fun invokeMcpTool(serverId: String, toolName: String, argsJsonText: String, requiredPermission: ToolPermission) {
+    val target = _mcpServers.value.firstOrNull { it.id == serverId } ?: return
+    viewModelScope.launch {
+      val args = try {
+        JSONObject(argsJsonText.ifBlank { "{}" })
+      } catch (_: Exception) {
+        showBanner("Invalid JSON arguments for MCP tool.")
+        return@launch
+      }
+      _isBusy.value = true
+      _busyLabel.value = "Calling MCP tool $toolName..."
+      val res = mcpClient.callTool(target, toolName, args, requiredPermission)
+      _isBusy.value = false
+      _busyLabel.value = ""
+      recordDiagnostic(
+        source = "MCP:${target.name}/$toolName",
+        endpoint = target.serverUrl,
+        httpStatus = res.httpStatus,
+        latencyMs = res.latencyMs,
+        success = res.success,
+        summary = if (res.success) res.output.take(180) else (res.error ?: "Call failed")
+      )
+      appendConsole("[MCP $toolName] ${if (res.success) res.output.take(240) else res.error}")
+      showBanner(if (res.success) "MCP tool '$toolName' executed (${res.latencyMs}ms)" else (res.error ?: "MCP call blocked/failed"))
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 8. Code Tools: Line Diff & Diagnostic Test Runner
+  // ------------------------------------------------------------------
+  fun snapshotCodeBaseline(code: String) {
+    _devCodeBaseline.value = code
+    appendConsole("[Diff Baseline] Saved snapshot (${code.lines().size} lines).")
+    showBanner("Saved code baseline for Diff Viewer.")
+  }
+
+  fun computeLineDiff(before: String, after: String): List<Pair<Char, String>> {
+    val oldLines = before.lines()
+    val newLines = after.lines()
+    val result = mutableListOf<Pair<Char, String>>()
+    val max = maxOf(oldLines.size, newLines.size)
+    for (i in 0 until max) {
+      val o = oldLines.getOrNull(i)
+      val n = newLines.getOrNull(i)
+      when {
+        o == n && o != null -> result.add(' ' to o)
+        o != null && n == null -> result.add('-' to o)
+        o == null && n != null -> result.add('+' to n)
+        o != null && n != null -> {
+          result.add('-' to o)
+          result.add('+' to n)
+        }
+      }
+    }
+    return result
+  }
+
+  fun runDeveloperSuiteChecks(project: MotionLabProject, code: String, framework: CodeFramework) {
+    val validation = codeBridge.validateCodeStatic(code, framework)
+    val qa = qualityInspector.inspectProject(project)
+    appendConsole("=== Developer Test Run ===")
+    appendConsole("1. Code Sandbox (${framework.displayName}): ${if (validation.securityCheckPassed) "PASS" else "BLOCKED"} (${validation.detectedDurationSec}s @ ${validation.detectedFps}fps)")
+    if (validation.error != null) appendConsole("   ERROR: ${validation.error}")
+    appendConsole("2. Project Quality Inspector: ${qa.overallScore}/100 (${qa.issues.size} notices)")
+    qa.issues.forEach { issue -> appendConsole("   [${issue.severity}] ${issue.title}: ${issue.description}") }
+    val enabledProviders = _aiProviders.value.count { it.enabled }
+    val connectedVoice = _voiceProviders.value.count { it.connectionStatus == ConnectionStatus.CONNECTED }
+    appendConsole("3. Integrations: $enabledProviders AI providers enabled, $connectedVoice voice providers connected, ${_mcpServers.value.size} MCP servers.")
+    showBanner("Test suite finished: Sandbox ${if (validation.isValid) "OK" else "FAIL"} • QA ${qa.overallScore}/100")
+  }
+
+  private fun recordDiagnostic(
+    source: String,
+    endpoint: String,
+    httpStatus: Int,
+    latencyMs: Long,
+    success: Boolean,
+    summary: String
+  ) {
+    val event = ApiDiagnosticEvent(
+      id = "diag_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(4)}",
+      source = source,
+      endpoint = endpoint,
+      httpStatus = httpStatus,
+      latencyMs = latencyMs,
+      success = success,
+      summary = summary.take(240)
+    )
+    _diagnostics.value = (listOf(event) + _diagnostics.value).take(60)
+    appendConsole("[${if (success) "OK" else "ERR"} $source HTTP $httpStatus ${latencyMs}ms] ${event.summary}")
+  }
+
+  // ------------------------------------------------------------------
+  // Clean Default Catalogs (Honest Statuses — Zero Fabricated Keys/Connections)
+  // ------------------------------------------------------------------
+  private fun defaultAiProviders(): List<ExternalAiProvider> = listOf(
+    ExternalAiProvider(
+      id = "prov_firebase_gemini",
+      name = "Gemini (Firebase AI Logic)",
+      protocol = LlmProtocol.FIREBASE_GEMINI,
+      baseUrl = LlmProtocol.FIREBASE_GEMINI.defaultBaseUrl,
+      authMethod = AuthMethod.NONE,
+      enabled = true,
+      isBuiltIn = true,
+      isBillable = false,
+      discoveredModels = listOf(GeminiAiService.MODEL_NAME),
+      selectedModel = GeminiAiService.MODEL_NAME,
+      connectionStatus = ConnectionStatus.CONNECTED,
+      usageInfo = "Built-in via Firebase App Check (no API key required)"
+    ),
+    ExternalAiProvider(
+      id = "prov_anthropic",
+      name = "Anthropic Claude API",
+      protocol = LlmProtocol.ANTHROPIC,
+      baseUrl = LlmProtocol.ANTHROPIC.defaultBaseUrl,
+      authMethod = AuthMethod.X_API_KEY,
+      vaultKeyId = "vault_ai_prov_anthropic",
+      enabled = true,
+      isBillable = true,
+      manualModels = listOf("claude-sonnet-4-20250514", "claude-3-7-sonnet-20250219", "claude-3-5-haiku-20241022"),
+      selectedModel = "claude-sonnet-4-20250514",
+      connectionStatus = if (keyVault.hasKey("vault_ai_prov_anthropic")) ConnectionStatus.UNTESTED else ConnectionStatus.NOT_CONFIGURED,
+      usageInfo = "Requires Anthropic API key • Direct HTTPS to api.anthropic.com"
+    ),
+    ExternalAiProvider(
+      id = "prov_openai",
+      name = "OpenAI API",
+      protocol = LlmProtocol.OPENAI_COMPATIBLE,
+      baseUrl = LlmProtocol.OPENAI_COMPATIBLE.defaultBaseUrl,
+      authMethod = AuthMethod.BEARER_TOKEN,
+      vaultKeyId = "vault_ai_prov_openai",
+      enabled = true,
+      isBillable = true,
+      manualModels = listOf("gpt-4o", "gpt-4o-mini"),
+      selectedModel = "gpt-4o-mini",
+      connectionStatus = if (keyVault.hasKey("vault_ai_prov_openai")) ConnectionStatus.UNTESTED else ConnectionStatus.NOT_CONFIGURED,
+      usageInfo = "Requires OpenAI API key • Supports /v1/models discovery"
+    ),
+    ExternalAiProvider(
+      id = "prov_openrouter",
+      name = "OpenRouter",
+      protocol = LlmProtocol.OPENROUTER,
+      baseUrl = LlmProtocol.OPENROUTER.defaultBaseUrl,
+      authMethod = AuthMethod.BEARER_TOKEN,
+      vaultKeyId = "vault_ai_prov_openrouter",
+      enabled = true,
+      isBillable = true,
+      manualModels = listOf("anthropic/claude-3.5-sonnet", "openai/gpt-4o-mini", "google/gemini-2.5-flash"),
+      selectedModel = "anthropic/claude-3.5-sonnet",
+      connectionStatus = if (keyVault.hasKey("vault_ai_prov_openrouter")) ConnectionStatus.UNTESTED else ConnectionStatus.NOT_CONFIGURED,
+      usageInfo = "Requires OpenRouter key • Multi-model routing"
+    ),
+    ExternalAiProvider(
+      id = "prov_groq",
+      name = "Groq",
+      protocol = LlmProtocol.GROQ,
+      baseUrl = LlmProtocol.GROQ.defaultBaseUrl,
+      authMethod = AuthMethod.BEARER_TOKEN,
+      vaultKeyId = "vault_ai_prov_groq",
+      enabled = true,
+      isBillable = false,
+      manualModels = listOf("llama-3.3-70b-versatile", "mixtral-8x7b-32768"),
+      selectedModel = "llama-3.3-70b-versatile",
+      connectionStatus = if (keyVault.hasKey("vault_ai_prov_groq")) ConnectionStatus.UNTESTED else ConnectionStatus.NOT_CONFIGURED,
+      usageInfo = "Requires Groq API key • Low-latency inference"
+    )
+  )
+
+  private fun defaultVoiceProviders(): List<VoiceProviderConfig> = listOf(
+    VoiceProviderConfig(
+      id = "voice_elevenlabs",
+      name = "ElevenLabs",
+      type = VoiceProviderType.ELEVENLABS,
+      baseUrl = VoiceProviderType.ELEVENLABS.defaultBaseUrl,
+      authMethod = AuthMethod.XI_API_KEY,
+      vaultKeyId = "vault_voice_elevenlabs",
+      selectedModel = "eleven_multilingual_v2",
+      outputFormat = "mp3",
+      connectionStatus = if (keyVault.hasKey("vault_voice_elevenlabs")) ConnectionStatus.UNTESTED else ConnectionStatus.NOT_CONFIGURED,
+      quotaSummary = "Add xi-api-key and tap Test Connection to fetch real voices & character quota"
+    ),
+    VoiceProviderConfig(
+      id = "voice_cartesia",
+      name = "Cartesia",
+      type = VoiceProviderType.CARTESIA,
+      baseUrl = VoiceProviderType.CARTESIA.defaultBaseUrl,
+      authMethod = AuthMethod.X_API_KEY,
+      vaultKeyId = "vault_voice_cartesia",
+      selectedModel = "sonic-2",
+      outputFormat = "wav",
+      connectionStatus = if (keyVault.hasKey("vault_voice_cartesia")) ConnectionStatus.UNTESTED else ConnectionStatus.NOT_CONFIGURED,
+      quotaSummary = "Uses Cartesia X-API-Key + Cartesia-Version header (/voices & /tts/bytes)"
+    ),
+    VoiceProviderConfig(
+      id = "voice_google_cloud",
+      name = "Google Cloud TTS",
+      type = VoiceProviderType.GOOGLE_CLOUD_TTS,
+      baseUrl = VoiceProviderType.GOOGLE_CLOUD_TTS.defaultBaseUrl,
+      authMethod = AuthMethod.X_GOOG_API_KEY,
+      vaultKeyId = "vault_voice_google_cloud",
+      selectedModel = "Neural2",
+      outputFormat = "mp3",
+      connectionStatus = if (keyVault.hasKey("vault_voice_google_cloud")) ConnectionStatus.UNTESTED else ConnectionStatus.NOT_CONFIGURED,
+      quotaSummary = "Requires Google Cloud Text-to-Speech API key"
+    ),
+    VoiceProviderConfig(
+      id = "voice_openai_audio",
+      name = "OpenAI Audio",
+      type = VoiceProviderType.OPENAI_AUDIO,
+      baseUrl = VoiceProviderType.OPENAI_AUDIO.defaultBaseUrl,
+      authMethod = AuthMethod.BEARER_TOKEN,
+      vaultKeyId = "vault_voice_openai_audio",
+      selectedModel = "gpt-4o-mini-tts",
+      selectedVoiceId = "alloy",
+      outputFormat = "mp3",
+      connectionStatus = if (keyVault.hasKey("vault_voice_openai_audio")) ConnectionStatus.UNTESTED else ConnectionStatus.NOT_CONFIGURED,
+      quotaSummary = "Requires OpenAI API key (/v1/audio/speech)"
+    ),
+    VoiceProviderConfig(
+      id = "voice_playht",
+      name = "PlayHT",
+      type = VoiceProviderType.PLAYHT,
+      baseUrl = VoiceProviderType.PLAYHT.defaultBaseUrl,
+      authMethod = AuthMethod.CUSTOM_HEADER,
+      customHeaderName = "AUTHORIZATION",
+      vaultKeyId = "vault_voice_playht",
+      selectedModel = "Play3.0-mini",
+      outputFormat = "mp3",
+      connectionStatus = if (keyVault.hasKey("vault_voice_playht")) ConnectionStatus.UNTESTED else ConnectionStatus.NOT_CONFIGURED,
+      quotaSummary = "Requires PlayHT Secret Key + X-USER-ID"
+    ),
+    VoiceProviderConfig(
+      id = "voice_android_local",
+      name = "On-Device Android TTS",
+      type = VoiceProviderType.ANDROID_LOCAL_TTS,
+      baseUrl = VoiceProviderType.ANDROID_LOCAL_TTS.defaultBaseUrl,
+      authMethod = AuthMethod.NONE,
+      selectedModel = "android.speech.tts",
+      selectedVoiceId = "local_bn",
+      discoveredVoices = listOf(
+        VoiceCatalogEntry("local_bn", "Bengali Narrator (On-Device)", "Bengali", "local"),
+        VoiceCatalogEntry("local_en", "English Studio (On-Device)", "English", "local"),
+        VoiceCatalogEntry("local_hi", "Hindi Narrator (On-Device)", "Hindi", "local"),
+        VoiceCatalogEntry("local_es", "Spanish Narrator (On-Device)", "Spanish", "local")
+      ),
+      outputFormat = "wav",
+      connectionStatus = ConnectionStatus.CONNECTED,
+      quotaSummary = "Free • Always available offline WAV synthesis"
+    )
+  )
+
+  private fun defaultExternalAgents(): List<ExternalConnectedAgent> = listOf(
+    ExternalConnectedAgent(
+      id = "ext_agent_gemini",
+      name = "Gemini Director",
+      subtitle = GeminiAiService.MODEL_NAME,
+      providerId = "prov_firebase_gemini",
+      modelId = GeminiAiService.MODEL_NAME,
+      defaultTask = "Script & Storyboard"
+    ),
+    ExternalConnectedAgent(
+      id = "ext_agent_claude",
+      name = "Claude",
+      subtitle = "claude-sonnet-4-20250514",
+      providerId = "prov_anthropic",
+      modelId = "claude-sonnet-4-20250514",
+      defaultTask = "Code & Remotion"
+    ),
+    ExternalConnectedAgent(
+      id = "ext_agent_openai",
+      name = "OpenAI",
+      subtitle = "gpt-4o-mini",
+      providerId = "prov_openai",
+      modelId = "gpt-4o-mini",
+      defaultTask = "Creative Script"
+    )
+  )
+
+  private fun defaultInternalAgents(): List<InternalAgentConfig> = listOf(
+    InternalAgentConfig(
+      id = "agent_production",
+      name = "Production Agent",
+      role = InternalAgentRole.PRODUCTION,
+      description = InternalAgentRole.PRODUCTION.shortDescription,
+      providerId = "prov_firebase_gemini",
+      modelId = GeminiAiService.MODEL_NAME,
+      systemInstructions = InternalAgentRole.PRODUCTION.defaultInstructions,
+      permissions = setOf(ToolPermission.READ_PROJECT, ToolPermission.READ_ASSETS, ToolPermission.MODIFY_PROJECT_FILES)
+    ),
+    InternalAgentConfig(
+      id = "agent_research",
+      name = "Research Agent",
+      role = InternalAgentRole.RESEARCH,
+      description = InternalAgentRole.RESEARCH.shortDescription,
+      providerId = "prov_firebase_gemini",
+      modelId = GeminiAiService.MODEL_NAME,
+      systemInstructions = InternalAgentRole.RESEARCH.defaultInstructions,
+      permissions = setOf(ToolPermission.READ_PROJECT)
+    ),
+    InternalAgentConfig(
+      id = "agent_developer",
+      name = "Developer Agent",
+      role = InternalAgentRole.DEVELOPER,
+      description = InternalAgentRole.DEVELOPER.shortDescription,
+      providerId = "prov_firebase_gemini",
+      modelId = GeminiAiService.MODEL_NAME,
+      systemInstructions = InternalAgentRole.DEVELOPER.defaultInstructions,
+      permissions = setOf(ToolPermission.READ_PROJECT, ToolPermission.GENERATE_CODE)
+    ),
+    InternalAgentConfig(
+      id = "agent_script",
+      name = "Script Agent",
+      role = InternalAgentRole.SCRIPT,
+      description = InternalAgentRole.SCRIPT.shortDescription,
+      providerId = "prov_firebase_gemini",
+      modelId = GeminiAiService.MODEL_NAME,
+      systemInstructions = InternalAgentRole.SCRIPT.defaultInstructions,
+      permissions = setOf(ToolPermission.READ_PROJECT)
+    ),
+    InternalAgentConfig(
+      id = "agent_audio",
+      name = "Audio Agent",
+      role = InternalAgentRole.AUDIO,
+      description = InternalAgentRole.AUDIO.shortDescription,
+      providerId = "prov_firebase_gemini",
+      modelId = GeminiAiService.MODEL_NAME,
+      systemInstructions = InternalAgentRole.AUDIO.defaultInstructions,
+      permissions = setOf(ToolPermission.READ_PROJECT, ToolPermission.READ_ASSETS, ToolPermission.GENERATE_AUDIO)
+    ),
+    InternalAgentConfig(
+      id = "agent_subtitle",
+      name = "Subtitle Agent",
+      role = InternalAgentRole.SUBTITLE,
+      description = InternalAgentRole.SUBTITLE.shortDescription,
+      providerId = "prov_firebase_gemini",
+      modelId = GeminiAiService.MODEL_NAME,
+      systemInstructions = InternalAgentRole.SUBTITLE.defaultInstructions,
+      permissions = setOf(ToolPermission.READ_PROJECT, ToolPermission.MODIFY_PROJECT_FILES)
+    ),
+    InternalAgentConfig(
+      id = "agent_quality",
+      name = "Quality Agent",
+      role = InternalAgentRole.QUALITY,
+      description = InternalAgentRole.QUALITY.shortDescription,
+      providerId = "prov_firebase_gemini",
+      modelId = GeminiAiService.MODEL_NAME,
+      systemInstructions = InternalAgentRole.QUALITY.defaultInstructions,
+      permissions = setOf(ToolPermission.READ_PROJECT, ToolPermission.READ_ASSETS)
+    )
+  )
+}

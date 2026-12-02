@@ -157,7 +157,7 @@ fun HomeScreen(
           label = "AI\nCode",
           icon = Icons.Filled.Code,
           modifier = Modifier.weight(1f).testTag("shortcut_ai_code")
-        ) { viewModel.navigateTo(ScreenDestination.AI_CODE_BRIDGE) }
+        ) { viewModel.navigateTo(ScreenDestination.CLAUDE_STUDIO) }
 
         ShortcutTile(
           label = if (showMoreTools) "Less" else "More",
@@ -180,8 +180,9 @@ fun HomeScreen(
           Row(
             modifier = Modifier
               .fillMaxWidth()
-              .padding(12.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly
+              .horizontalScroll(rememberScrollState())
+              .padding(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
           ) {
             MiniToolButton("New Project", Icons.Filled.AddBox) {
               viewModel.createNewBlankProject()
@@ -194,6 +195,9 @@ fun HomeScreen(
             }
             MiniToolButton("Library", Icons.Filled.Folder) {
               viewModel.navigateTo(ScreenDestination.ASSET_LIBRARY)
+            }
+            MiniToolButton("Dev Mode", Icons.Filled.Terminal) {
+              viewModel.navigateTo(ScreenDestination.DEVELOPER_MODE_HUB)
             }
           }
         }

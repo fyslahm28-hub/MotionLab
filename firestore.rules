@@ -252,6 +252,27 @@ service cloud.firestore {
         && isValidTimestamp(data.createdAt);
     }
 
+    function isValidDevItem(data, userId) {
+      return data.keys().hasOnly([
+          'userId', 'itemType', 'title', 'payloadJson', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'userId', 'itemType', 'title', 'payloadJson', 'createdAt', 'updatedAt'
+        ])
+        && !('apiKey' in data)
+        && !('secret' in data)
+        && !('authToken' in data)
+        && data.userId == userId
+        && data.itemType is string && data.itemType in [
+          'AI_PROVIDER', 'VOICE_PROVIDER', 'EXTERNAL_AGENT',
+          'INTERNAL_AGENT', 'MCP_SERVER', 'CHAT_MESSAGE', 'VOICE_GENERATION'
+        ]
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.payloadJson is string && data.payloadJson.size() >= 2 && data.payloadJson.size() <= 48000
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
     function isValidOwnerLicenseClaim(userId) {
       let lic = get(/databases/$(database)/documents/licenses/$(incoming().licenseKey)).data;
       return incoming().diff(existing()).affectedKeys().hasOnly([
@@ -374,6 +395,20 @@ service cloud.firestore {
           && isValidId(exportId)
           && isValidExportRecord(incoming(), userId);
         allow update: if false;
+        allow delete: if isOwner(userId) || isAdmin();
+      }
+
+      // Developer Mode Non-Secret Config & History Subcollection
+      match /devItems/{itemId} {
+        allow get, list: if isOwner(userId) || isAdmin();
+        allow create: if isOwner(userId)
+          && isValidId(itemId)
+          && isValidDevItem(incoming(), userId);
+        allow update: if isOwner(userId)
+          && isValidDevItem(incoming(), userId)
+          && incoming().userId == existing().userId
+          && incoming().itemType == existing().itemType
+          && incoming().createdAt == existing().createdAt;
         allow delete: if isOwner(userId) || isAdmin();
       }
     }

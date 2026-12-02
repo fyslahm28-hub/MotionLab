@@ -177,6 +177,22 @@
         "createdAt": { "type": "string", "format": "timestamp" }
       },
       "required": ["actorUid", "actorEmail", "eventType", "description", "severity", "createdAt"]
+    },
+    "DeveloperItem": {
+      "description": "Non-secret Developer Mode configuration or history record (external AI providers, voice providers, external/internal agents, MCP servers, chat turns, voice history). Raw API keys are strictly forbidden and stored exclusively in on-device Android Keystore AES-GCM vault.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "itemType": {
+          "type": "string",
+          "enum": ["AI_PROVIDER", "VOICE_PROVIDER", "EXTERNAL_AGENT", "INTERNAL_AGENT", "MCP_SERVER", "CHAT_MESSAGE", "VOICE_GENERATION"]
+        },
+        "title": { "type": "string", "maxLength": 140 },
+        "payloadJson": { "type": "string", "maxLength": 48000 },
+        "createdAt": { "type": "string", "format": "timestamp" },
+        "updatedAt": { "type": "string", "format": "timestamp" }
+      },
+      "required": ["userId", "itemType", "title", "payloadJson", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -203,6 +219,10 @@
     "/users/{userId}/exports/{exportId}": {
       "schema": { "$ref": "#/entities/ExportJobRecord" },
       "description": "User video render and export history."
+    },
+    "/users/{userId}/devItems/{itemId}": {
+      "schema": { "$ref": "#/entities/DeveloperItem" },
+      "description": "User-owned non-secret Developer Mode providers, agents, MCP servers, chat history, and voice generation metadata."
     },
     "/licenses/{licenseId}": {
       "schema": { "$ref": "#/entities/LicenseRecord" },
