@@ -233,7 +233,7 @@ object MediaImportHelper {
    */
   fun exportProjectToPackageJson(project: MotionLabProject): String {
     val root = JSONObject().apply {
-      put("schemaVersion", 1)
+      put("schemaVersion", 2)
       put("format", "MOTIONLAB_PROJECT_PACKAGE")
       put("id", project.id)
       put("title", project.title)
@@ -269,6 +269,25 @@ object MediaImportHelper {
             put("cropAspect", c.cropAspect)
             put("scale", c.scale.toDouble())
             put("rotationDeg", c.rotationDeg.toDouble())
+            put("posX", c.posX.toDouble())
+            put("posY", c.posY.toDouble())
+            put("opacity", c.opacity.toDouble())
+            put("highlights", c.highlights.toDouble())
+            put("shadows", c.shadows.toDouble())
+            put("temperature", c.temperature.toDouble())
+            put("tint", c.tint.toDouble())
+            put("lutPreset", c.lutPreset.name)
+            put("blurRadius", c.blurRadius.toDouble())
+            put("vignetteIntensity", c.vignetteIntensity.toDouble())
+            put("grainIntensity", c.grainIntensity.toDouble())
+            put("bloomIntensity", c.bloomIntensity.toDouble())
+            put("motionBlur", c.motionBlur.toDouble())
+            put("chromaKeyEnabled", c.chromaKeyEnabled)
+            put("chromaKeyColorHex", c.chromaKeyColorHex)
+            put("blendMode", c.blendMode.name)
+            put("easingCurve", c.easingCurve.name)
+            put("backgroundStyleHex", c.backgroundStyleHex)
+            put("isManualOverride", c.isManualOverride)
           })
         }
       })
@@ -279,11 +298,20 @@ object MediaImportHelper {
             put("id", a.id)
             put("name", a.name)
             put("category", a.category)
+            put("subCategory", a.subCategory.name)
+            put("speakerName", a.speakerName)
             put("durationMs", a.durationMs)
             put("startOffsetMs", a.startOffsetMs)
             put("volume", a.volume.toDouble())
             put("muted", a.isMuted)
             put("audioUri", a.audioUri)
+            put("fadeInMs", a.fadeInMs)
+            put("fadeOutMs", a.fadeOutMs)
+            put("duckingEnabled", a.duckingEnabled)
+            put("noiseReduction", a.noiseReduction)
+            put("eqPreset", a.eqPreset.name)
+            put("syncEventTag", a.syncEventTag)
+            put("isManualOverride", a.isManualOverride)
           })
         }
       })
@@ -311,8 +339,17 @@ object MediaImportHelper {
             put("colorHex", t.colorHex)
             put("fontSizeSp", t.fontSizeSp)
             put("animation", t.animation.name)
+            put("exitAnimation", t.exitAnimation.name)
+            put("granularity", t.granularity.name)
+            put("easingCurve", t.easingCurve.name)
+            put("layerRole", t.layerRole.name)
             put("bold", t.isBold)
+            put("posX", t.posX.toDouble())
             put("alignmentY", t.alignmentY.toDouble())
+            put("scale", t.scale.toDouble())
+            put("rotationDeg", t.rotationDeg.toDouble())
+            put("opacity", t.opacity.toDouble())
+            put("isManualOverride", t.isManualOverride)
           })
         }
       })
@@ -328,6 +365,16 @@ object MediaImportHelper {
             put("posX", st.posX.toDouble())
             put("posY", st.posY.toDouble())
             put("scale", st.scale.toDouble())
+            put("layerCategory", st.layerCategory.name)
+            put("colorHex", st.colorHex)
+            put("rotationDeg", st.rotationDeg.toDouble())
+            put("opacity", st.opacity.toDouble())
+            put("entranceAnimation", st.entranceAnimation.name)
+            put("exitAnimation", st.exitAnimation.name)
+            put("easingCurve", st.easingCurve.name)
+            put("motionPath", st.motionPath)
+            put("assetUri", st.assetUri)
+            put("isManualOverride", st.isManualOverride)
           })
         }
       })
@@ -383,7 +430,29 @@ object MediaImportHelper {
               ?: ClipAnimationStyle.NONE,
             cropAspect = c.optString("cropAspect", "FREE"),
             scale = c.optDouble("scale", 1.0).toFloat(),
-            rotationDeg = c.optDouble("rotationDeg", 0.0).toFloat()
+            rotationDeg = c.optDouble("rotationDeg", 0.0).toFloat(),
+            posX = c.optDouble("posX", 0.5).toFloat(),
+            posY = c.optDouble("posY", 0.5).toFloat(),
+            opacity = c.optDouble("opacity", 1.0).toFloat(),
+            highlights = c.optDouble("highlights", 0.0).toFloat(),
+            shadows = c.optDouble("shadows", 0.0).toFloat(),
+            temperature = c.optDouble("temperature", 0.0).toFloat(),
+            tint = c.optDouble("tint", 0.0).toFloat(),
+            lutPreset = enumValues<ColorLutPreset>().firstOrNull { it.name == c.optString("lutPreset") }
+              ?: ColorLutPreset.NONE,
+            blurRadius = c.optDouble("blurRadius", 0.0).toFloat(),
+            vignetteIntensity = c.optDouble("vignetteIntensity", 0.15).toFloat(),
+            grainIntensity = c.optDouble("grainIntensity", 0.0).toFloat(),
+            bloomIntensity = c.optDouble("bloomIntensity", 0.0).toFloat(),
+            motionBlur = c.optDouble("motionBlur", 0.0).toFloat(),
+            chromaKeyEnabled = c.optBoolean("chromaKeyEnabled", false),
+            chromaKeyColorHex = c.optString("chromaKeyColorHex", "#00FF00"),
+            blendMode = enumValues<BlendModeType>().firstOrNull { it.name == c.optString("blendMode") }
+              ?: BlendModeType.NORMAL,
+            easingCurve = enumValues<EasingCurve>().firstOrNull { it.name == c.optString("easingCurve") }
+              ?: EasingCurve.EASE_IN_OUT,
+            backgroundStyleHex = c.optString("backgroundStyleHex", "#0E2920"),
+            isManualOverride = c.optBoolean("isManualOverride", false)
           )
         )
       }
@@ -392,16 +461,28 @@ object MediaImportHelper {
       val audArr = root.optJSONArray("audioTracks") ?: JSONArray()
       for (i in 0 until audArr.length()) {
         val a = audArr.getJSONObject(i)
+        val cat = a.optString("category", "BGM")
         audioTracks.add(
           AudioTrackItem(
             id = a.optString("id", "aud_imp_$i"),
             name = a.optString("name", "Audio ${i + 1}"),
-            category = a.optString("category", "BGM"),
+            category = cat,
+            subCategory = enumValues<AudioSubCategory>().firstOrNull { it.name == a.optString("subCategory") }
+              ?: if (cat.equals("VOICEOVER", true)) AudioSubCategory.VOICEOVER else AudioSubCategory.BGM,
+            speakerName = a.optString("speakerName", "Narrator"),
             durationMs = a.optLong("durationMs", 5000L),
             startOffsetMs = a.optLong("startOffsetMs", 0L),
             volume = a.optDouble("volume", 0.85).toFloat(),
             isMuted = a.optBoolean("muted", false),
-            audioUri = a.optString("audioUri", "")
+            audioUri = a.optString("audioUri", ""),
+            fadeInMs = a.optLong("fadeInMs", 200L),
+            fadeOutMs = a.optLong("fadeOutMs", 300L),
+            duckingEnabled = a.optBoolean("duckingEnabled", cat.equals("BGM", true)),
+            noiseReduction = a.optBoolean("noiseReduction", cat.equals("VOICEOVER", true)),
+            eqPreset = enumValues<AudioEqPreset>().firstOrNull { it.name == a.optString("eqPreset") }
+              ?: AudioEqPreset.FLAT,
+            syncEventTag = a.optString("syncEventTag", ""),
+            isManualOverride = a.optBoolean("isManualOverride", false)
           )
         )
       }
@@ -436,8 +517,21 @@ object MediaImportHelper {
             fontSizeSp = t.optInt("fontSizeSp", 22),
             animation = enumValues<TextAnimationStyle>().firstOrNull { it.name == t.optString("animation") }
               ?: TextAnimationStyle.POP_BOUNCE,
+            exitAnimation = enumValues<TextAnimationStyle>().firstOrNull { it.name == t.optString("exitAnimation") }
+              ?: TextAnimationStyle.FADE_IN,
+            granularity = enumValues<TextGranularity>().firstOrNull { it.name == t.optString("granularity") }
+              ?: TextGranularity.FULL_TEXT,
+            easingCurve = enumValues<EasingCurve>().firstOrNull { it.name == t.optString("easingCurve") }
+              ?: EasingCurve.EASE_OUT,
+            layerRole = enumValues<TextLayerRole>().firstOrNull { it.name == t.optString("layerRole") }
+              ?: TextLayerRole.TITLE,
             isBold = t.optBoolean("bold", true),
-            alignmentY = t.optDouble("alignmentY", 0.75).toFloat()
+            posX = t.optDouble("posX", 0.5).toFloat(),
+            alignmentY = t.optDouble("alignmentY", 0.75).toFloat(),
+            scale = t.optDouble("scale", 1.0).toFloat(),
+            rotationDeg = t.optDouble("rotationDeg", 0.0).toFloat(),
+            opacity = t.optDouble("opacity", 1.0).toFloat(),
+            isManualOverride = t.optBoolean("isManualOverride", false)
           )
         )
       }
@@ -455,7 +549,21 @@ object MediaImportHelper {
             endMs = st.optLong("endMs", 4000L),
             posX = st.optDouble("posX", 0.5).toFloat(),
             posY = st.optDouble("posY", 0.35).toFloat(),
-            scale = st.optDouble("scale", 1.0).toFloat()
+            scale = st.optDouble("scale", 1.0).toFloat(),
+            layerCategory = enumValues<GraphicLayerCategory>().firstOrNull { it.name == st.optString("layerCategory") }
+              ?: GraphicLayerCategory.GRAPHIC,
+            colorHex = st.optString("colorHex", "#42D9A0"),
+            rotationDeg = st.optDouble("rotationDeg", 0.0).toFloat(),
+            opacity = st.optDouble("opacity", 1.0).toFloat(),
+            entranceAnimation = enumValues<TextAnimationStyle>().firstOrNull { it.name == st.optString("entranceAnimation") }
+              ?: TextAnimationStyle.POP_BOUNCE,
+            exitAnimation = enumValues<TextAnimationStyle>().firstOrNull { it.name == st.optString("exitAnimation") }
+              ?: TextAnimationStyle.FADE_IN,
+            easingCurve = enumValues<EasingCurve>().firstOrNull { it.name == st.optString("easingCurve") }
+              ?: EasingCurve.SPRING_BOUNCE,
+            motionPath = st.optString("motionPath", "NONE"),
+            assetUri = st.optString("assetUri", ""),
+            isManualOverride = st.optBoolean("isManualOverride", false)
           )
         )
       }

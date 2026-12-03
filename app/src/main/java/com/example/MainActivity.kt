@@ -64,6 +64,7 @@ private data class SharedMotionLabServices(
   val gemini: GeminiAiService,
   val tts: RealTtsEngine,
   val audioPlayer: AudioPlaybackEngine,
+  val assetGenerator: ProceduralAssetGeneratorService,
   val quality: QualityInspectorService,
   val renderer: RealMp4Renderer,
   val keyVault: SecureKeyVault,
@@ -95,7 +96,8 @@ fun MotionLabRootApp() {
     val gemini = GeminiAiService()
     val tts = RealTtsEngine(appContext)
     val audioPlayer = AudioPlaybackEngine()
-    val quality = QualityInspectorService()
+    val assetGenerator = ProceduralAssetGeneratorService(appContext)
+    val quality = QualityInspectorService(assetGenerator)
     val renderer = RealMp4Renderer(appContext)
     val keyVault = SecureKeyVault(appContext)
     val providerRegistry = ActiveAiProviderRegistry(appContext, keyVault)
@@ -112,6 +114,7 @@ fun MotionLabRootApp() {
       gemini = gemini,
       tts = tts,
       audioPlayer = audioPlayer,
+      assetGenerator = assetGenerator,
       quality = quality,
       renderer = renderer,
       keyVault = keyVault,
@@ -139,7 +142,7 @@ fun MotionLabRootApp() {
           geminiAi = services.gemini,
           ttsEngine = services.tts,
           audioPlayer = services.audioPlayer,
-          productionAgent = AiProductionAgentService(services.gemini, services.tts, services.quality, services.unifiedAi),
+          productionAgent = AiProductionAgentService(services.gemini, services.tts, services.quality, services.unifiedAi, services.assetGenerator),
           audioSrtService = AudioSrtService(services.tts, services.gemini),
           codeBridge = services.codeBridge,
           qualityInspector = services.quality,
@@ -147,7 +150,8 @@ fun MotionLabRootApp() {
           licenseService = LicenseService(),
           googleAuthManager = services.googleAuthManager,
           unifiedAi = services.unifiedAi,
-          providerRegistry = services.providerRegistry
+          providerRegistry = services.providerRegistry,
+          assetGenerator = services.assetGenerator
         )
       }
     }

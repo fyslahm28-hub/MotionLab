@@ -933,7 +933,26 @@ class FirestoreRepository private constructor(
     "animation" to c.animation.name,
     "cropAspect" to c.cropAspect,
     "scale" to c.scale.toDouble(),
-    "rotationDeg" to c.rotationDeg.toDouble()
+    "rotationDeg" to c.rotationDeg.toDouble(),
+    "posX" to c.posX.toDouble(),
+    "posY" to c.posY.toDouble(),
+    "opacity" to c.opacity.toDouble(),
+    "highlights" to c.highlights.toDouble(),
+    "shadows" to c.shadows.toDouble(),
+    "temperature" to c.temperature.toDouble(),
+    "tint" to c.tint.toDouble(),
+    "lutPreset" to c.lutPreset.name,
+    "blurRadius" to c.blurRadius.toDouble(),
+    "vignetteIntensity" to c.vignetteIntensity.toDouble(),
+    "grainIntensity" to c.grainIntensity.toDouble(),
+    "bloomIntensity" to c.bloomIntensity.toDouble(),
+    "motionBlur" to c.motionBlur.toDouble(),
+    "chromaKeyEnabled" to c.chromaKeyEnabled,
+    "chromaKeyColorHex" to c.chromaKeyColorHex.take(16),
+    "blendMode" to c.blendMode.name,
+    "easingCurve" to c.easingCurve.name,
+    "backgroundStyleHex" to c.backgroundStyleHex.take(16),
+    "isManualOverride" to c.isManualOverride
   )
 
   @Suppress("UNCHECKED_CAST")
@@ -960,7 +979,26 @@ class FirestoreRepository private constructor(
       animation = enumValues<ClipAnimationStyle>().firstOrNull { it.name == m["animation"] } ?: ClipAnimationStyle.NONE,
       cropAspect = m["cropAspect"] as? String ?: "FREE",
       scale = (m["scale"] as? Number)?.toFloat() ?: 1.0f,
-      rotationDeg = (m["rotationDeg"] as? Number)?.toFloat() ?: 0f
+      rotationDeg = (m["rotationDeg"] as? Number)?.toFloat() ?: 0f,
+      posX = (m["posX"] as? Number)?.toFloat() ?: 0.5f,
+      posY = (m["posY"] as? Number)?.toFloat() ?: 0.5f,
+      opacity = (m["opacity"] as? Number)?.toFloat() ?: 1.0f,
+      highlights = (m["highlights"] as? Number)?.toFloat() ?: 0.0f,
+      shadows = (m["shadows"] as? Number)?.toFloat() ?: 0.0f,
+      temperature = (m["temperature"] as? Number)?.toFloat() ?: 0.0f,
+      tint = (m["tint"] as? Number)?.toFloat() ?: 0.0f,
+      lutPreset = enumValues<ColorLutPreset>().firstOrNull { it.name == m["lutPreset"] } ?: ColorLutPreset.NONE,
+      blurRadius = (m["blurRadius"] as? Number)?.toFloat() ?: 0f,
+      vignetteIntensity = (m["vignetteIntensity"] as? Number)?.toFloat() ?: 0.15f,
+      grainIntensity = (m["grainIntensity"] as? Number)?.toFloat() ?: 0f,
+      bloomIntensity = (m["bloomIntensity"] as? Number)?.toFloat() ?: 0f,
+      motionBlur = (m["motionBlur"] as? Number)?.toFloat() ?: 0f,
+      chromaKeyEnabled = m["chromaKeyEnabled"] as? Boolean ?: false,
+      chromaKeyColorHex = m["chromaKeyColorHex"] as? String ?: "#00FF00",
+      blendMode = enumValues<BlendModeType>().firstOrNull { it.name == m["blendMode"] } ?: BlendModeType.NORMAL,
+      easingCurve = enumValues<EasingCurve>().firstOrNull { it.name == m["easingCurve"] } ?: EasingCurve.EASE_IN_OUT,
+      backgroundStyleHex = m["backgroundStyleHex"] as? String ?: "#0E2920",
+      isManualOverride = m["isManualOverride"] as? Boolean ?: false
     )
   } ?: emptyList()
 
@@ -968,27 +1006,47 @@ class FirestoreRepository private constructor(
     "id" to a.id,
     "name" to a.name.take(120),
     "category" to a.category,
+    "subCategory" to a.subCategory.name,
+    "speakerName" to a.speakerName.take(64),
     "durationMs" to a.durationMs,
     "startOffsetMs" to a.startOffsetMs,
     "volume" to a.volume.toDouble(),
     "muted" to a.isMuted,
     "audioUri" to a.audioUri.take(1000),
-    "waveformPoints" to a.waveformPoints.take(64).map { it.toDouble() }
+    "waveformPoints" to a.waveformPoints.take(64).map { it.toDouble() },
+    "fadeInMs" to a.fadeInMs,
+    "fadeOutMs" to a.fadeOutMs,
+    "duckingEnabled" to a.duckingEnabled,
+    "noiseReduction" to a.noiseReduction,
+    "eqPreset" to a.eqPreset.name,
+    "syncEventTag" to a.syncEventTag.take(80),
+    "isManualOverride" to a.isManualOverride
   )
 
   @Suppress("UNCHECKED_CAST")
   private fun parseAudioTracks(raw: Any?): List<AudioTrackItem> = (raw as? List<*>)?.mapNotNull { item ->
     val m = item as? Map<String, Any?> ?: return@mapNotNull null
+    val cat = m["category"] as? String ?: "BGM"
     AudioTrackItem(
       id = m["id"] as? String ?: "aud_${UUID.randomUUID().toString().take(6)}",
       name = m["name"] as? String ?: "Audio Track",
-      category = m["category"] as? String ?: "BGM",
+      category = cat,
       durationMs = (m["durationMs"] as? Number)?.toLong() ?: 5000L,
       startOffsetMs = (m["startOffsetMs"] as? Number)?.toLong() ?: 0L,
       volume = (m["volume"] as? Number)?.toFloat() ?: 0.85f,
       isMuted = m["muted"] as? Boolean ?: false,
       audioUri = m["audioUri"] as? String ?: "",
-      waveformPoints = (m["waveformPoints"] as? List<*>)?.mapNotNull { (it as? Number)?.toFloat() } ?: emptyList()
+      waveformPoints = (m["waveformPoints"] as? List<*>)?.mapNotNull { (it as? Number)?.toFloat() } ?: emptyList(),
+      subCategory = enumValues<AudioSubCategory>().firstOrNull { it.name == m["subCategory"] }
+        ?: if (cat.equals("VOICEOVER", true)) AudioSubCategory.VOICEOVER else AudioSubCategory.BGM,
+      speakerName = m["speakerName"] as? String ?: "Narrator",
+      fadeInMs = (m["fadeInMs"] as? Number)?.toLong() ?: 200L,
+      fadeOutMs = (m["fadeOutMs"] as? Number)?.toLong() ?: 300L,
+      duckingEnabled = m["duckingEnabled"] as? Boolean ?: cat.equals("BGM", true),
+      noiseReduction = m["noiseReduction"] as? Boolean ?: cat.equals("VOICEOVER", true),
+      eqPreset = enumValues<AudioEqPreset>().firstOrNull { it.name == m["eqPreset"] } ?: AudioEqPreset.FLAT,
+      syncEventTag = m["syncEventTag"] as? String ?: "",
+      isManualOverride = m["isManualOverride"] as? Boolean ?: false
     )
   } ?: emptyList()
 
@@ -1022,8 +1080,20 @@ class FirestoreRepository private constructor(
     "colorHex" to t.colorHex,
     "fontSizeSp" to t.fontSizeSp,
     "animation" to t.animation.name,
+    "exitAnimation" to t.exitAnimation.name,
+    "granularity" to t.granularity.name,
+    "easingCurve" to t.easingCurve.name,
+    "layerRole" to t.layerRole.name,
     "bold" to t.isBold,
-    "alignmentY" to t.alignmentY.toDouble()
+    "posX" to t.posX.toDouble(),
+    "alignmentY" to t.alignmentY.toDouble(),
+    "scale" to t.scale.toDouble(),
+    "rotationDeg" to t.rotationDeg.toDouble(),
+    "opacity" to t.opacity.toDouble(),
+    "fontFamilyName" to t.fontFamilyName.take(64),
+    "backgroundHex" to t.backgroundHex.take(16),
+    "shadowGlowHex" to t.shadowGlowHex.take(16),
+    "isManualOverride" to t.isManualOverride
   )
 
   @Suppress("UNCHECKED_CAST")
@@ -1038,8 +1108,24 @@ class FirestoreRepository private constructor(
       fontSizeSp = (m["fontSizeSp"] as? Number)?.toInt() ?: 22,
       animation = enumValues<TextAnimationStyle>().firstOrNull { it.name == m["animation"] }
         ?: TextAnimationStyle.POP_BOUNCE,
+      exitAnimation = enumValues<TextAnimationStyle>().firstOrNull { it.name == m["exitAnimation"] }
+        ?: TextAnimationStyle.FADE_IN,
+      granularity = enumValues<TextGranularity>().firstOrNull { it.name == m["granularity"] }
+        ?: TextGranularity.FULL_TEXT,
+      easingCurve = enumValues<EasingCurve>().firstOrNull { it.name == m["easingCurve"] }
+        ?: EasingCurve.EASE_OUT,
+      layerRole = enumValues<TextLayerRole>().firstOrNull { it.name == m["layerRole"] }
+        ?: TextLayerRole.TITLE,
       isBold = m["bold"] as? Boolean ?: true,
-      alignmentY = (m["alignmentY"] as? Number)?.toFloat() ?: 0.75f
+      posX = (m["posX"] as? Number)?.toFloat() ?: 0.5f,
+      alignmentY = (m["alignmentY"] as? Number)?.toFloat() ?: 0.75f,
+      scale = (m["scale"] as? Number)?.toFloat() ?: 1.0f,
+      rotationDeg = (m["rotationDeg"] as? Number)?.toFloat() ?: 0f,
+      opacity = (m["opacity"] as? Number)?.toFloat() ?: 1.0f,
+      fontFamilyName = m["fontFamilyName"] as? String ?: "Noto Sans / Roboto",
+      backgroundHex = m["backgroundHex"] as? String ?: "#78000000",
+      shadowGlowHex = m["shadowGlowHex"] as? String ?: "#000000",
+      isManualOverride = m["isManualOverride"] as? Boolean ?: false
     )
   } ?: emptyList()
 
@@ -1051,7 +1137,11 @@ class FirestoreRepository private constructor(
     "durationSec" to s.durationSec,
     "visualResName" to DrawableNameMapper.toName(s.sceneVisualRes),
     "cameraMovement" to s.cameraMovement.take(80),
-    "mood" to s.mood.take(60)
+    "mood" to s.mood.take(60),
+    "backgroundAssetUri" to s.backgroundAssetUri.take(1000),
+    "sfxCue" to s.sfxCue.take(80),
+    "ambientCue" to s.ambientCue.take(80),
+    "colorGradePreset" to s.colorGradePreset.take(64)
   )
 
   @Suppress("UNCHECKED_CAST")
@@ -1065,7 +1155,11 @@ class FirestoreRepository private constructor(
       durationSec = (m["durationSec"] as? Number)?.toInt() ?: 5,
       sceneVisualRes = DrawableNameMapper.toResId(m["visualResName"] as? String),
       cameraMovement = m["cameraMovement"] as? String ?: "Slow Push In",
-      mood = m["mood"] as? String ?: "Cinematic"
+      mood = m["mood"] as? String ?: "Cinematic",
+      backgroundAssetUri = m["backgroundAssetUri"] as? String ?: "",
+      sfxCue = m["sfxCue"] as? String ?: "Cinematic Whoosh",
+      ambientCue = m["ambientCue"] as? String ?: "Warm Studio Ambience",
+      colorGradePreset = m["colorGradePreset"] as? String ?: ColorLutPreset.TEAL_ORANGE_CINEMA.name
     )
   } ?: emptyList()
 
@@ -1077,7 +1171,17 @@ class FirestoreRepository private constructor(
     "endMs" to s.endMs,
     "posX" to s.posX.toDouble(),
     "posY" to s.posY.toDouble(),
-    "scale" to s.scale.toDouble()
+    "scale" to s.scale.toDouble(),
+    "layerCategory" to s.layerCategory.name,
+    "colorHex" to s.colorHex.take(16),
+    "rotationDeg" to s.rotationDeg.toDouble(),
+    "opacity" to s.opacity.toDouble(),
+    "entranceAnimation" to s.entranceAnimation.name,
+    "exitAnimation" to s.exitAnimation.name,
+    "easingCurve" to s.easingCurve.name,
+    "motionPath" to s.motionPath.take(40),
+    "assetUri" to s.assetUri.take(1000),
+    "isManualOverride" to s.isManualOverride
   )
 
   @Suppress("UNCHECKED_CAST")
@@ -1091,7 +1195,21 @@ class FirestoreRepository private constructor(
       endMs = (m["endMs"] as? Number)?.toLong() ?: 4000L,
       posX = (m["posX"] as? Number)?.toFloat() ?: 0.5f,
       posY = (m["posY"] as? Number)?.toFloat() ?: 0.35f,
-      scale = (m["scale"] as? Number)?.toFloat() ?: 1.0f
+      scale = (m["scale"] as? Number)?.toFloat() ?: 1.0f,
+      layerCategory = enumValues<GraphicLayerCategory>().firstOrNull { it.name == m["layerCategory"] }
+        ?: GraphicLayerCategory.GRAPHIC,
+      colorHex = m["colorHex"] as? String ?: "#42D9A0",
+      rotationDeg = (m["rotationDeg"] as? Number)?.toFloat() ?: 0f,
+      opacity = (m["opacity"] as? Number)?.toFloat() ?: 1.0f,
+      entranceAnimation = enumValues<TextAnimationStyle>().firstOrNull { it.name == m["entranceAnimation"] }
+        ?: TextAnimationStyle.POP_BOUNCE,
+      exitAnimation = enumValues<TextAnimationStyle>().firstOrNull { it.name == m["exitAnimation"] }
+        ?: TextAnimationStyle.FADE_IN,
+      easingCurve = enumValues<EasingCurve>().firstOrNull { it.name == m["easingCurve"] }
+        ?: EasingCurve.SPRING_BOUNCE,
+      motionPath = m["motionPath"] as? String ?: "NONE",
+      assetUri = m["assetUri"] as? String ?: "",
+      isManualOverride = m["isManualOverride"] as? Boolean ?: false
     )
   } ?: emptyList()
 
@@ -1102,7 +1220,10 @@ class FirestoreRepository private constructor(
     "scale" to k.scale.toDouble(),
     "offsetX" to k.offsetX.toDouble(),
     "offsetY" to k.offsetY.toDouble(),
-    "opacity" to k.opacity.toDouble()
+    "opacity" to k.opacity.toDouble(),
+    "rotationDeg" to k.rotationDeg.toDouble(),
+    "easingCurve" to k.easingCurve.name,
+    "targetElementType" to k.targetElementType
   )
 
   @Suppress("UNCHECKED_CAST")
@@ -1115,7 +1236,11 @@ class FirestoreRepository private constructor(
       scale = (m["scale"] as? Number)?.toFloat() ?: 1.0f,
       offsetX = (m["offsetX"] as? Number)?.toFloat() ?: 0f,
       offsetY = (m["offsetY"] as? Number)?.toFloat() ?: 0f,
-      opacity = (m["opacity"] as? Number)?.toFloat() ?: 1.0f
+      opacity = (m["opacity"] as? Number)?.toFloat() ?: 1.0f,
+      rotationDeg = (m["rotationDeg"] as? Number)?.toFloat() ?: 0f,
+      easingCurve = enumValues<EasingCurve>().firstOrNull { it.name == m["easingCurve"] }
+        ?: EasingCurve.EASE_IN_OUT,
+      targetElementType = m["targetElementType"] as? String ?: CanvasElementType.VIDEO_CLIP.name
     )
   } ?: emptyList()
 }

@@ -2,12 +2,15 @@ package com.example.motionlab.service
 
 import android.media.MediaPlayer
 import android.util.Log
+import com.example.motionlab.model.AudioSubCategory
 import com.example.motionlab.model.AudioTrackItem
 import java.io.File
 
 /**
- * Real Android MediaPlayer engine for playing imported audio tracks and synthesized
- * TTS voiceovers synchronized with the editor timeline playhead.
+ * Real Android MediaPlayer engine for multi-track timeline audio playback:
+ * - Synchronizes voiceovers, dialogue, BGM, ambient soundscapes, transition whooshes, and impact SFX
+ * - Applies real-time fadeInMs / fadeOutMs envelopes
+ * - Applies automatic BGM/Ambience ducking when a Voiceover or Dialogue track is active
  */
 class AudioPlaybackEngine {
 
@@ -24,6 +27,14 @@ class AudioPlaybackEngine {
       return
     }
 
+    val isVoiceActive = tracks.any { t ->
+      !t.isMuted &&
+        (t.category.equals("VOICEOVER", ignoreCase = true) ||
+          t.subCategory == AudioSubCategory.VOICEOVER ||
+          t.subCategory == AudioSubCategory.DIALOGUE) &&
+        playheadMs in t.startOffsetMs until (t.startOffsetMs + t.durationMs)
+    }
+
     val activeIds = mutableSetOf<String>()
     for (track in tracks) {
       if (track.isMuted || track.audioUri.isBlank()) continue
@@ -35,14 +46,29 @@ class AudioPlaybackEngine {
 
       activeIds.add(track.id)
       val relativePos = (playheadMs - track.startOffsetMs).toInt().coerceAtLeast(0)
+      val remainingMs = (trackEnd - playheadMs).coerceAtLeast(0L)
+
+      // Compute real-time fade-in, fade-out & voice ducking gain
+      val fadeInGain = if (track.fadeInMs > 0L && relativePos < track.fadeInMs) {
+        (relativePos.toFloat() / track.fadeInMs.toFloat()).coerceIn(0.05f, 1f)
+      } else 1f
+      val fadeOutGain = if (track.fadeOutMs > 0L && remainingMs < track.fadeOutMs) {
+        (remainingMs.toFloat() / track.fadeOutMs.toFloat()).coerceIn(0.05f, 1f)
+      } else 1f
+      val duckGain = if (track.duckingEnabled && isVoiceActive &&
+        track.subCategory != AudioSubCategory.VOICEOVER &&
+        track.subCategory != AudioSubCategory.DIALOGUE
+      ) 0.55f else 1.0f
+
+      val effectiveVol = (track.volume * fadeInGain * fadeOutGain * duckGain).coerceIn(0f, 1f)
+
       val player = activePlayers[track.id]
       if (player == null) {
         try {
           val mp = MediaPlayer().apply {
             setDataSource(file.absolutePath)
             prepare()
-            val vol = track.volume.coerceIn(0f, 1f)
-            setVolume(vol, vol)
+            setVolume(effectiveVol, effectiveVol)
             if (relativePos < duration) seekTo(relativePos)
             start()
           }
@@ -52,8 +78,7 @@ class AudioPlaybackEngine {
         }
       } else {
         try {
-          val vol = track.volume.coerceIn(0f, 1f)
-          player.setVolume(vol, vol)
+          player.setVolume(effectiveVol, effectiveVol)
           if (!player.isPlaying && relativePos < player.duration) {
             player.seekTo(relativePos)
             player.start()

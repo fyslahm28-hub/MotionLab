@@ -271,7 +271,12 @@ class RealMp4Renderer(private val appContext: Context) {
     overlayBmp: Bitmap?,
     config: RenderConfig
   ) {
-    canvas.drawColor(Color.parseColor("#0B1512"))
+    val bgBaseColor = try {
+      Color.parseColor(clip.backgroundStyleHex)
+    } catch (_: Exception) {
+      Color.parseColor("#0B1512")
+    }
+    canvas.drawColor(bgBaseColor)
 
     // Optional Mask clipping
     canvas.save()
@@ -299,24 +304,27 @@ class RealMp4Renderer(private val appContext: Context) {
       MaskShape.NONE -> {}
     }
 
+    val easedProgress = clip.easingCurve.evaluate(clipProgress)
+
     if (bitmap != null && !bitmap.isRecycled) {
       val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
       paint.colorFilter = buildColorMatrixFilter(clip)
 
-      // Compute animation + keyframe transforms
+      // Compute animation + keyframe transforms with easing curve
       var animScale = clip.scale
-      var animTx = 0f
-      var animAlpha = 255
+      var animTx = (clip.posX - 0.5f) * width
+      var animTy = (clip.posY - 0.5f) * height
+      var animAlpha = (clip.opacity.coerceIn(0.1f, 1.0f) * 255).toInt()
       when (clip.animation) {
-        ClipAnimationStyle.KEN_BURNS_IN -> animScale *= (1.0f + 0.14f * clipProgress)
-        ClipAnimationStyle.KEN_BURNS_OUT -> animScale *= (1.14f - 0.14f * clipProgress)
+        ClipAnimationStyle.KEN_BURNS_IN -> animScale *= (1.0f + 0.14f * easedProgress)
+        ClipAnimationStyle.KEN_BURNS_OUT -> animScale *= (1.14f - 0.14f * easedProgress)
         ClipAnimationStyle.PAN_LEFT -> {
           animScale *= 1.12f
-          animTx = -width * 0.06f * clipProgress
+          animTx -= width * 0.06f * easedProgress
         }
         ClipAnimationStyle.PAN_RIGHT -> {
           animScale *= 1.12f
-          animTx = width * 0.06f * clipProgress
+          animTx += width * 0.06f * easedProgress
         }
         ClipAnimationStyle.FADE_IN_OUT -> {
           val fade = when {
@@ -324,7 +332,7 @@ class RealMp4Renderer(private val appContext: Context) {
             clipProgress > 0.85f -> (1f - clipProgress) / 0.15f
             else -> 1f
           }
-          animAlpha = (fade.coerceIn(0f, 1f) * 255).toInt()
+          animAlpha = (fade.coerceIn(0f, 1f) * animAlpha).toInt()
         }
         ClipAnimationStyle.NONE -> {}
       }
@@ -333,7 +341,7 @@ class RealMp4Renderer(private val appContext: Context) {
       if (clip.transition != TransitionType.NONE && clipProgress < 0.18f) {
         val t = (clipProgress / 0.18f).coerceIn(0f, 1f)
         when (clip.transition) {
-          TransitionType.CROSSFADE, TransitionType.DISSOLVE -> animAlpha = (t * 255).toInt()
+          TransitionType.CROSSFADE, TransitionType.DISSOLVE -> animAlpha = (t * animAlpha).toInt()
           TransitionType.ZOOM_IN -> animScale *= (1.25f - 0.25f * t)
           TransitionType.WHIP_PAN -> animTx += (1f - t) * width * 0.35f
           TransitionType.LIGHT_LEAK -> {}
@@ -350,7 +358,7 @@ class RealMp4Renderer(private val appContext: Context) {
       val drawW = bitmap.width * baseScale * animScale
       val drawH = bitmap.height * baseScale * animScale
       val left = (width - drawW) / 2f + animTx
-      val top = (height - drawH) / 2f
+      val top = (height - drawH) / 2f + animTy
 
       canvas.save()
       if (clip.rotationDeg != 0f) {
@@ -358,6 +366,31 @@ class RealMp4Renderer(private val appContext: Context) {
       }
       canvas.drawBitmap(bitmap, null, RectF(left, top, left + drawW, top + drawH), paint)
       canvas.restore()
+    }
+
+    // Per-clip bloom / grain / vignette grading layers
+    if (clip.bloomIntensity > 0.01f) {
+      val a = (clip.bloomIntensity.coerceIn(0f, 1f) * 90).toInt()
+      canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), Paint().apply { color = Color.argb(a, 255, 245, 220) })
+    }
+    if (clip.vignetteIntensity > 0.01f) {
+      val vigAlpha = (clip.vignetteIntensity.coerceIn(0f, 1f) * 195).toInt()
+      val grad = RadialGradient(
+        width / 2f, height / 2f, maxOf(width, height) * 0.65f,
+        intArrayOf(Color.TRANSPARENT, Color.argb(vigAlpha, 0, 0, 0)),
+        floatArrayOf(0.50f, 1.0f),
+        Shader.TileMode.CLAMP
+      )
+      canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), Paint().apply { shader = grad })
+    }
+    if (clip.grainIntensity > 0.01f) {
+      val ga = (clip.grainIntensity.coerceIn(0f, 1f) * 70).toInt()
+      val grainPaint = Paint().apply { color = Color.argb(ga, 255, 255, 255) }
+      for (i in 0 until 60) {
+        val gx = ((timeMs * 31 + i * 97) % width).toFloat()
+        val gy = ((timeMs * 17 + i * 53) % height).toFloat()
+        canvas.drawRect(gx, gy, gx + 3f, gy + 3f, grainPaint)
+      }
     }
 
     // Optional PIP / Overlay layer
@@ -416,40 +449,66 @@ class RealMp4Renderer(private val appContext: Context) {
 
     canvas.restore()
 
-    // Draw active Stickers
+    // Draw active Stickers / Shapes / Graphics / Character Layers
     project.stickers.filter { timeMs in it.startMs..it.endMs }.forEach { st ->
       val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textSize = (minOf(width, height) * 0.08f * st.scale)
         textAlign = Paint.Align.CENTER
+        alpha = (st.opacity.coerceIn(0.1f, 1.0f) * 255).toInt()
       }
-      canvas.drawText(st.emoji, width * st.posX, height * st.posY, p)
+      val motionDx = if (st.motionPath == "FLOAT_ORBIT" || st.motionPath == "SLIDE_HORIZONTAL") {
+        (sin(timeMs / 400.0) * width * 0.025f).toFloat()
+      } else 0f
+      val cx = width * st.posX + motionDx
+      val cy = height * st.posY
+      canvas.save()
+      if (st.rotationDeg != 0f) {
+        canvas.rotate(st.rotationDeg, cx, cy)
+      }
+      canvas.drawText(st.emoji, cx, cy, p)
+      canvas.restore()
     }
 
-    // Draw active Text Overlays
+    // Draw active Text Overlays (supports FULL_TEXT, WORD_BY_WORD, CHAR_BY_CHAR)
     project.textOverlays.filter { timeMs in it.startMs..it.endMs }.forEach { ov ->
+      val rawProg = ((timeMs - ov.startMs).toFloat() / (ov.endMs - ov.startMs).coerceAtLeast(1L)).coerceIn(0f, 1f)
+      val eased = ov.easingCurve.evaluate((rawProg / 0.35f).coerceIn(0f, 1f))
       val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = try { Color.parseColor(ov.colorHex) } catch (_: Exception) { Color.WHITE }
-        textSize = (ov.fontSizeSp * (height / 360f)).coerceIn(22f, 110f)
+        textSize = (ov.fontSizeSp * ov.scale * (height / 360f)).coerceIn(20f, 120f)
         typeface = if (ov.isBold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
         textAlign = Paint.Align.CENTER
+        alpha = (ov.opacity.coerceIn(0.1f, 1f) * eased.coerceIn(0.2f, 1f) * 255).toInt()
         setShadowLayer(8f, 0f, 3f, Color.BLACK)
       }
-      val display = if (ov.animation == TextAnimationStyle.TYPEWRITER) {
-        val p = ((timeMs - ov.startMs).toFloat() / (ov.endMs - ov.startMs).coerceAtLeast(1L)).coerceIn(0f, 1f)
-        ov.text.take((ov.text.length * p).toInt().coerceAtLeast(1))
-      } else ov.text
+      val display = when {
+        ov.animation == TextAnimationStyle.TYPEWRITER || ov.granularity == TextGranularity.CHAR_BY_CHAR ->
+          ov.text.take((ov.text.length * rawProg).toInt().coerceAtLeast(1))
+        ov.granularity == TextGranularity.WORD_BY_WORD -> {
+          val words = ov.text.split(Regex("\\s+")).filter { it.isNotBlank() }
+          val count = ((words.size * (rawProg * 1.35f).coerceAtMost(1f)).toInt()).coerceAtLeast(1)
+          words.take(count).joinToString(" ")
+        }
+        else -> ov.text
+      }
 
-      val y = height * ov.alignmentY.coerceIn(0.15f, 0.90f)
+      val x = width * ov.posX.coerceIn(0.10f, 0.90f)
+      val y = height * ov.alignmentY.coerceIn(0.12f, 0.92f)
       val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(120, 11, 21, 18) }
       val tw = textPaint.measureText(display)
+      canvas.save()
+      if (ov.rotationDeg != 0f) {
+        canvas.rotate(ov.rotationDeg, x, y)
+      }
       canvas.drawRoundRect(
-        width / 2f - tw / 2f - 24f,
+        x - tw / 2f - 24f,
         y - textPaint.textSize,
-        width / 2f + tw / 2f + 24f,
+        x + tw / 2f + 24f,
         y + 18f,
         16f, 16f, bgPaint
       )
-      canvas.drawText(display, width / 2f, y, textPaint)
+      canvas.drawText(display, x, y, textPaint)
+      canvas.restore()
     }
 
     // Draw burned-in SRT Subtitles
@@ -489,7 +548,8 @@ class RealMp4Renderer(private val appContext: Context) {
 
   private fun buildColorMatrixFilter(clip: VideoClip): ColorMatrixColorFilter {
     val cm = ColorMatrix()
-    cm.setSaturation(clip.saturation.coerceIn(0f, 2f))
+    val effectiveSat = (clip.saturation * clip.lutPreset.satMult).coerceIn(0f, 2f)
+    cm.setSaturation(effectiveSat)
 
     val filterMatrix = when (clip.filter) {
       VideoFilter.CINEMATIC -> ColorMatrix(floatArrayOf(
@@ -521,13 +581,15 @@ class RealMp4Renderer(private val appContext: Context) {
     }
     cm.postConcat(filterMatrix)
 
-    val c = clip.contrast.coerceIn(0.4f, 2.0f)
-    val b = (clip.brightness - 1.0f) * 120f
+    val c = (clip.contrast * clip.lutPreset.contrastMult + clip.highlights * 0.12f).coerceIn(0.4f, 2.0f)
+    val b = (clip.brightness - 1.0f) * 120f + (clip.shadows * 25f)
+    val tempShift = (clip.temperature + clip.lutPreset.tempShift) * 28f
+    val tintShift = (clip.tint + clip.lutPreset.tintShift) * 22f
     val translate = (-0.5f * c + 0.5f) * 255f + b
     cm.postConcat(ColorMatrix(floatArrayOf(
-      c, 0f, 0f, 0f, translate,
-      0f, c, 0f, 0f, translate,
-      0f, 0f, c, 0f, translate,
+      c, 0f, 0f, 0f, translate + tempShift,
+      0f, c, 0f, 0f, translate + tintShift,
+      0f, 0f, c, 0f, translate - tempShift,
       0f, 0f, 0f, 1f, 0f
     )))
     return ColorMatrixColorFilter(cm)

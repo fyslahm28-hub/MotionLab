@@ -189,4 +189,50 @@ class MotionLabEngineTest {
     assertTrue(providers.any { it.id == "firebase_ai_gemini" && it.isConfigured })
     assertTrue(providers.any { it.id == "remote_ffmpeg_remotion" && !it.isConfigured })
   }
+
+  @Test
+  fun testModularCodeSyncProceduralAssetsAnd12PointCompleteness() {
+    val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+    val assetGen = com.example.motionlab.service.ProceduralAssetGeneratorService(context)
+
+    // 1. Verify 21-Category Professional Asset Catalog
+    val catalog = assetGen.getFullCatalog(emptyList())
+    val distinctCategories = catalog.map { it.category }.toSet()
+    assertTrue("Catalog should cover all 20 built-in professional categories", distinctCategories.size >= 20)
+
+    // 2. Verify real WAV & PNG procedural asset synthesis on disk
+    val whooshFile = assetGen.synthesizeWhooshWav(durationMs = 450L)
+    assertTrue(whooshFile.exists() && whooshFile.length() > 1000L)
+
+    val bgPng = assetGen.generateSceneBackgroundPng(1, "Cyber Dhaka", "Neon skyline", "Cinematic")
+    assertTrue(bgPng.exists() && bgPng.length() > 1000L)
+
+    // 3. Verify Two-Way Modular Code Generation & Editing Sync
+    val files = engine.generateModularCodeFiles()
+    assertTrue(files.any { it.path == "scenes/Scene_1.tsx" })
+    assertTrue(files.any { it.path == "components/Typography.json" })
+    assertTrue(files.any { it.path == "audio/SoundDesign.json" })
+
+    val scene1 = files.first { it.path == "scenes/Scene_1.tsx" }
+    val editedScene1 = scene1.code
+      .replace("Clip 1", "Edited Hero Scene")
+      .replace("lutPreset: \"NONE\"", "lutPreset: \"TEAL_ORANGE_CINEMA\"")
+    val syncRes = engine.applyModularCodeEdit("scenes/Scene_1.tsx", editedScene1)
+    assertTrue(syncRes.isSuccess)
+    val updatedClip = engine.currentProject.videoClips.first()
+    assertEquals("Edited Hero Scene", updatedClip.name)
+    assertEquals(ColorLutPreset.TEAL_ORANGE_CINEMA, updatedClip.lutPreset)
+    assertTrue("Manual code edits must mark isManualOverride = true", updatedClip.isManualOverride)
+
+    // 4. Verify 12-Point Completeness Checklist & One-Tap Auto-Fix All
+    val inspectorWithGen = QualityInspectorService(assetGen)
+    val initialReport = inspectorWithGen.inspectProject(engine.currentProject)
+    assertEquals(12, initialReport.checklist.size)
+
+    val fullyFixed = inspectorWithGen.applyAllAutoFixes(engine.currentProject)
+    val postFixReport = inspectorWithGen.inspectProject(fullyFixed)
+    assertEquals(0, postFixReport.failedCount)
+    assertTrue(fullyFixed.audioTracks.any { it.subCategory == AudioSubCategory.BGM })
+    assertTrue(fullyFixed.audioTracks.any { it.subCategory == AudioSubCategory.SFX_WHOOSH || it.subCategory == AudioSubCategory.SFX_IMPACT })
+  }
 }

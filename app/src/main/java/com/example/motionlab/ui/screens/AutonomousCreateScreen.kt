@@ -3,6 +3,7 @@ package com.example.motionlab.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -37,6 +38,7 @@ fun AutonomousCreateScreen(
   val aiProviders by viewModel.aiProviders.collectAsState()
   val globalDefaultId by viewModel.globalDefaultProviderId.collectAsState()
   val activeProviderLabel = remember(aiProviders, globalDefaultId) { viewModel.activeAiProviderLabel() }
+  val grantedPermissions by viewModel.agentPermissions.collectAsState()
 
   var prompt by remember { mutableStateOf("") }
   var language by remember { mutableStateOf("Bengali") }
@@ -45,6 +47,10 @@ fun AutonomousCreateScreen(
   var aspectRatio by remember { mutableStateOf(AspectRatio.RATIO_9_16) }
   var voiceGender by remember { mutableStateOf("Male") }
   var includeSubtitles by remember { mutableStateOf(true) }
+  var includeBgm by remember { mutableStateOf(true) }
+  var includeSfx by remember { mutableStateOf(true) }
+  var includeMotionGraphics by remember { mutableStateOf(true) }
+  var showPermissionsPanel by remember { mutableStateOf(false) }
 
   BackHandler { viewModel.navigateTo(ScreenDestination.HOME) }
 
@@ -59,13 +65,25 @@ fun AutonomousCreateScreen(
       TopAppBar(
         title = {
           Column {
-            Text("Autonomous AI Director", color = MotionLabTextMain, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-            Text("Active AI: $activeProviderLabel", color = MotionLabAccent, fontSize = 10.sp)
+            Text("Autonomous AI Production Agent", color = MotionLabTextMain, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+            Text("Active AI: $activeProviderLabel • ${grantedPermissions.size}/10 Permissions", color = MotionLabAccent, fontSize = 10.sp)
           }
         },
         navigationIcon = {
           IconButton(onClick = { viewModel.navigateTo(ScreenDestination.HOME) }) {
             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = MotionLabTextMain)
+          }
+        },
+        actions = {
+          IconButton(
+            onClick = { showPermissionsPanel = !showPermissionsPanel },
+            modifier = Modifier.testTag("toggle_agent_permissions_button")
+          ) {
+            Icon(
+              Icons.Filled.Security,
+              contentDescription = "Agent Activity & Permissions",
+              tint = if (showPermissionsPanel) MotionLabGold else MotionLabAccent
+            )
           }
         },
         colors = TopAppBarDefaults.topAppBarColors(containerColor = MotionLabSurface)
@@ -79,6 +97,93 @@ fun AutonomousCreateScreen(
       contentPadding = PaddingValues(16.dp),
       verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+      // 1. Dedicated Agent Activity & 10-Capability Permissions Panel
+      item {
+        Surface(
+          shape = RoundedCornerShape(18.dp),
+          color = MotionLabSurface,
+          modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, if (showPermissionsPanel) MotionLabGold else MotionLabBorder, RoundedCornerShape(18.dp))
+        ) {
+          Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clickable { showPermissionsPanel = !showPermissionsPanel },
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Filled.VerifiedUser, contentDescription = null, tint = MotionLabGold, modifier = Modifier.size(18.dp))
+                Column {
+                  Text(
+                    "Agent Activity & Granular Permissions (${grantedPermissions.size}/10 Enabled)",
+                    color = MotionLabTextMain,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp
+                  )
+                  Text(
+                    "Tap to configure allowed tools, modifiable files & production access",
+                    color = MotionLabTextMuted,
+                    fontSize = 10.sp
+                  )
+                }
+              }
+              Icon(
+                if (showPermissionsPanel) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                contentDescription = null,
+                tint = MotionLabAccent
+              )
+            }
+
+            if (showPermissionsPanel) {
+              HorizontalDivider(color = MotionLabBorder)
+
+              // Agent Access Scope Summary
+              val snap = job?.activitySnapshot
+              Text("Connected AI Provider: ${snap?.activeProviderName ?: activeProviderLabel}", color = MotionLabAccent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+              Text(
+                "Accessible Asset Categories: Backgrounds, Motion Graphics, Animated Titles, Lower Thirds, LUTs, BGM, Whooshes, Impacts, Ambience & Voiceover",
+                color = MotionLabTextSecondary,
+                fontSize = 10.sp
+              )
+              Text(
+                "Modifiable Project Files: scenes/Scene_*.tsx, components/Typography.json, components/VisualLayers.json, audio/SoundDesign.json, animations/Keyframes.json",
+                color = MotionLabTextSecondary,
+                fontSize = 10.sp
+              )
+
+              Spacer(modifier = Modifier.height(4.dp))
+              Text("Granular Agent Capabilities (Toggle before running):", color = MotionLabGold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+
+              ProductionAgentPermission.entries.forEach { perm ->
+                val enabled = perm in grantedPermissions
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MotionLabElevated)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically
+                ) {
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(perm.displayName, color = MotionLabTextMain, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text(perm.description, color = MotionLabTextMuted, fontSize = 10.sp)
+                  }
+                  Switch(
+                    checked = enabled,
+                    onCheckedChange = { if (!isRunning) viewModel.toggleProductionAgentPermission(perm) }
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // 2. Creative Video Brief Form
       item {
         Surface(
           shape = RoundedCornerShape(18.dp),
@@ -125,21 +230,16 @@ fun AutonomousCreateScreen(
               }
             }
 
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.SpaceBetween,
-              verticalAlignment = Alignment.CenterVertically
-            ) {
-              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("Male", "Female").forEach { g ->
-                  FilterChip(selected = voiceGender == g, onClick = { if (!isRunning) voiceGender = g }, label = { Text("$g Voice", fontSize = 11.sp) })
-                }
+            // Production Elements Toggles (BGM, SFX, Motion Graphics, SRT)
+            Text("Autonomous Production Layers", color = MotionLabTextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+              listOf("Male", "Female").forEach { g ->
+                FilterChip(selected = voiceGender == g, onClick = { if (!isRunning) voiceGender = g }, label = { Text("$g Voice", fontSize = 11.sp) })
               }
-              Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("SRT", color = MotionLabTextSecondary, fontSize = 12.sp)
-                Spacer(modifier = Modifier.width(4.dp))
-                Switch(checked = includeSubtitles, onCheckedChange = { if (!isRunning) includeSubtitles = it })
-              }
+              FilterChip(selected = includeBgm, onClick = { if (!isRunning) includeBgm = !includeBgm }, label = { Text("BGM Track", fontSize = 11.sp) })
+              FilterChip(selected = includeSfx, onClick = { if (!isRunning) includeSfx = !includeSfx }, label = { Text("Whoosh & Impact SFX", fontSize = 11.sp) })
+              FilterChip(selected = includeMotionGraphics, onClick = { if (!isRunning) includeMotionGraphics = !includeMotionGraphics }, label = { Text("Motion Graphics", fontSize = 11.sp) })
+              FilterChip(selected = includeSubtitles, onClick = { if (!isRunning) includeSubtitles = !includeSubtitles }, label = { Text("Sync SRT", fontSize = 11.sp) })
             }
 
             if (aiProviders.isNotEmpty()) {
@@ -166,7 +266,10 @@ fun AutonomousCreateScreen(
                       durationSeconds = durationSec,
                       aspectRatio = aspectRatio,
                       voiceGender = voiceGender,
-                      includeSubtitles = includeSubtitles
+                      includeSubtitles = includeSubtitles,
+                      includeBgm = includeBgm,
+                      includeSfxAndAmbience = includeSfx,
+                      includeMotionGraphics = includeMotionGraphics
                     )
                   )
                 },
@@ -179,7 +282,7 @@ fun AutonomousCreateScreen(
               ) {
                 Icon(Icons.Filled.AutoAwesome, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Direct Autonomous Video", fontWeight = FontWeight.Bold)
+                Text("Direct Complete Editable Video", fontWeight = FontWeight.Bold)
               }
             } else {
               Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
@@ -206,7 +309,7 @@ fun AutonomousCreateScreen(
         }
       }
 
-      // Live Production Job Progress & Logs
+      // 3. Live 10-Stage Production Job Progress, Generated Assets & Completeness Report
       job?.let { currentJob ->
         item {
           Surface(
@@ -272,15 +375,52 @@ fun AutonomousCreateScreen(
                 }
               }
 
+              // Real-Time Generated Assets & SFX Summary
+              val genAssets = currentJob.activitySnapshot.generatedAssetsLog
+              if (genAssets.isNotEmpty()) {
+                HorizontalDivider(color = MotionLabBorder)
+                Text("Generated Visual, Audio & Motion Assets (${genAssets.size}):", color = MotionLabGold, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                genAssets.forEach { assetLine ->
+                  Text("• $assetLine", color = MotionLabTextSecondary, fontSize = 10.sp)
+                }
+              }
+
+              // 12-Point Completeness Checklist Summary
+              currentJob.completenessReport?.let { rep ->
+                HorizontalDivider(color = MotionLabBorder)
+                Text(
+                  "12-Point Production Completeness: ${rep.overallScore}/100 (${rep.completedCount} Completed • ${rep.warningCount} Warnings • ${rep.failedCount} Failed)",
+                  color = MotionLabAccent,
+                  fontSize = 11.sp,
+                  fontWeight = FontWeight.Bold
+                )
+              }
+
               if (currentJob.status == ProductionStatus.COMPLETED && currentJob.generatedProject != null) {
-                Button(
-                  onClick = { viewModel.navigateTo(ScreenDestination.EDITOR) },
-                  modifier = Modifier.fillMaxWidth().testTag("open_generated_project_button"),
-                  colors = ButtonDefaults.buttonColors(containerColor = MotionLabPrimary)
-                ) {
-                  Icon(Icons.Filled.MovieCreation, contentDescription = null)
-                  Spacer(modifier = Modifier.width(8.dp))
-                  Text("Open '${currentJob.generatedProject.title}' in Editor", fontWeight = FontWeight.Bold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                  Button(
+                    onClick = {
+                      viewModel.setEditorMode("VISUAL")
+                      viewModel.navigateTo(ScreenDestination.EDITOR)
+                    },
+                    modifier = Modifier.weight(1f).testTag("open_generated_project_button"),
+                    colors = ButtonDefaults.buttonColors(containerColor = MotionLabPrimary)
+                  ) {
+                    Icon(Icons.Filled.MovieCreation, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Visual Editor", fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                  }
+                  OutlinedButton(
+                    onClick = {
+                      viewModel.setEditorMode("CODE")
+                      viewModel.navigateTo(ScreenDestination.EDITOR)
+                    },
+                    modifier = Modifier.weight(1f)
+                  ) {
+                    Icon(Icons.Filled.Code, contentDescription = null, tint = MotionLabAccent, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Code Editor", color = MotionLabAccent, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                  }
                 }
               }
             }

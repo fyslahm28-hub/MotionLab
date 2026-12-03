@@ -76,7 +76,8 @@ class MotionLabViewModel(
   val googleAuthManager: SharedGoogleAuthManager,
   val unifiedAi: UnifiedAiService? = null,
   val providerRegistry: ActiveAiProviderRegistry? = null,
-  val appUpdateService: AppUpdateService = AppUpdateService(appContext)
+  val appUpdateService: AppUpdateService = AppUpdateService(appContext),
+  val assetGenerator: ProceduralAssetGeneratorService = ProceduralAssetGeneratorService(appContext)
 ) : ViewModel() {
 
   val appUpdateState: StateFlow<InAppUpdateState> = appUpdateService.state
@@ -193,6 +194,23 @@ class MotionLabViewModel(
 
   private val _exportJobState = MutableStateFlow(ExportJobState())
   val exportJobState: StateFlow<ExportJobState> = _exportJobState.asStateFlow()
+
+  // --- Visual vs. Synchronized Modular Code Mode & Direct Canvas Selection ---
+  private val _editorMode = MutableStateFlow("VISUAL")
+  val editorMode: StateFlow<String> = _editorMode.asStateFlow()
+
+  private val _selectedCanvasElementType = MutableStateFlow(CanvasElementType.VIDEO_CLIP)
+  val selectedCanvasElementType: StateFlow<CanvasElementType> = _selectedCanvasElementType.asStateFlow()
+
+  private val _selectedCanvasElementId = MutableStateFlow<String?>(null)
+  val selectedCanvasElementId: StateFlow<String?> = _selectedCanvasElementId.asStateFlow()
+
+  // --- 21-Category Professional Asset Library & 10-Capability Production Agent Permissions ---
+  private val _catalogRefreshTick = MutableStateFlow(0)
+  val catalogRefreshTick: StateFlow<Int> = _catalogRefreshTick.asStateFlow()
+
+  private val _agentPermissions = MutableStateFlow(ProductionAgentPermission.entries.toSet())
+  val agentPermissions: StateFlow<Set<ProductionAgentPermission>> = _agentPermissions.asStateFlow()
 
   private var playbackJob: Job? = null
   private var autoSaveJob: Job? = null
@@ -850,6 +868,507 @@ class MotionLabViewModel(
   fun deleteKeyframe(id: String) = applyEngineEdit { deleteKeyframe(id) }
 
   // ------------------------------------------------------------------
+  // Synchronized Visual + Modular Code Mode & Direct Canvas Manipulation
+  // ------------------------------------------------------------------
+  fun setEditorMode(mode: String) {
+    _editorMode.value = if (mode == "CODE") "CODE" else "VISUAL"
+  }
+
+  fun getModularCodeFiles(): List<ModularCodeFile> =
+    projectEngine.generateModularCodeFiles(_activeProject.value)
+
+  fun applyModularCodeFileEdit(filePath: String, editedCode: String) {
+    var applyResult: Result<MotionLabProject>? = null
+    applyEngineEdit {
+      val res = applyModularCodeEdit(filePath, editedCode)
+      applyResult = res
+      res.getOrElse { currentProject }
+    }
+    if (applyResult?.isSuccess == true) {
+      showSnackbar("Synchronized '$filePath' with Visual Preview & Timeline (manual overrides preserved)")
+    } else {
+      showSnackbar("Code sync error: ${applyResult?.exceptionOrNull()?.localizedMessage ?: "Syntax error"}")
+    }
+  }
+
+  fun selectCanvasElement(type: CanvasElementType, id: String?) {
+    _selectedCanvasElementType.value = type
+    _selectedCanvasElementId.value = id
+    if (type == CanvasElementType.VIDEO_CLIP && id != null) {
+      _selectedClipId.value = id
+    }
+  }
+
+  fun dragCanvasElement(type: CanvasElementType, id: String, newPosX: Float, newPosY: Float) {
+    when (type) {
+      CanvasElementType.VIDEO_CLIP, CanvasElementType.FOREGROUND_OVERLAY -> {
+        applyEngineEdit { updateClipCanvasPosition(id, newPosX, newPosY) }
+      }
+      CanvasElementType.TEXT_OVERLAY -> {
+        applyEngineEdit { updateTextOverlayProperties(id, posX = newPosX, alignmentY = newPosY) }
+      }
+      CanvasElementType.STICKER_LAYER -> {
+        applyEngineEdit { updateStickerLayerProperties(id, posX = newPosX, posY = newPosY) }
+      }
+      else -> {}
+    }
+  }
+
+  fun transformCanvasElement(
+    type: CanvasElementType,
+    id: String,
+    scale: Float? = null,
+    rotationDeg: Float? = null,
+    opacity: Float? = null
+  ) {
+    when (type) {
+      CanvasElementType.VIDEO_CLIP, CanvasElementType.FOREGROUND_OVERLAY -> {
+        val clip = _activeProject.value.videoClips.firstOrNull { it.id == id } ?: return
+        applyEngineEdit {
+          updateClipCanvasPosition(
+            clipId = id,
+            posX = clip.posX,
+            posY = clip.posY,
+            scale = scale,
+            rotationDeg = rotationDeg,
+            opacity = opacity
+          )
+        }
+      }
+      CanvasElementType.TEXT_OVERLAY -> {
+        applyEngineEdit {
+          updateTextOverlayProperties(
+            id = id,
+            scale = scale,
+            rotationDeg = rotationDeg,
+            opacity = opacity
+          )
+        }
+      }
+      CanvasElementType.STICKER_LAYER -> {
+        applyEngineEdit {
+          updateStickerLayerProperties(
+            id = id,
+            scale = scale,
+            rotationDeg = rotationDeg,
+            opacity = opacity
+          )
+        }
+      }
+      else -> {}
+    }
+  }
+
+  fun updateSelectedClipColorGrading(
+    brightness: Float? = null,
+    contrast: Float? = null,
+    saturation: Float? = null,
+    highlights: Float? = null,
+    shadows: Float? = null,
+    temperature: Float? = null,
+    tint: Float? = null,
+    lutPreset: ColorLutPreset? = null,
+    vignetteIntensity: Float? = null,
+    grainIntensity: Float? = null,
+    bloomIntensity: Float? = null,
+    opacity: Float? = null,
+    backgroundStyleHex: String? = null,
+    applyAll: Boolean = false
+  ) {
+    val curClip = _activeProject.value.videoClips.firstOrNull { it.id == _selectedClipId.value }
+      ?: _activeProject.value.videoClips.firstOrNull()
+      ?: return
+    applyEngineEdit {
+      var p = updateClipColorGrading(
+        clipId = curClip.id,
+        brightness = brightness ?: curClip.brightness,
+        contrast = contrast ?: curClip.contrast,
+        saturation = saturation ?: curClip.saturation,
+        highlights = highlights ?: curClip.highlights,
+        shadows = shadows ?: curClip.shadows,
+        temperature = temperature ?: curClip.temperature,
+        tint = tint ?: curClip.tint,
+        lutPreset = lutPreset ?: curClip.lutPreset,
+        vignetteIntensity = vignetteIntensity ?: curClip.vignetteIntensity,
+        grainIntensity = grainIntensity ?: curClip.grainIntensity,
+        bloomIntensity = bloomIntensity ?: curClip.bloomIntensity,
+        applyToAllClips = applyAll
+      )
+      if (opacity != null) {
+        p = updateClipCanvasPosition(curClip.id, curClip.posX, curClip.posY, opacity = opacity)
+      }
+      if (backgroundStyleHex != null) {
+        val updatedClips = p.videoClips.map { c ->
+          if (applyAll || c.id == curClip.id) c.copy(backgroundStyleHex = backgroundStyleHex, isManualOverride = true) else c
+        }
+        p = applyExternalMutation(p.copy(videoClips = updatedClips))
+      }
+      p
+    }
+  }
+
+  fun updateTextOverlayFull(
+    id: String,
+    text: String? = null,
+    colorHex: String? = null,
+    fontSizeSp: Int? = null,
+    animation: TextAnimationStyle? = null,
+    alignmentX: Float? = null,
+    alignmentY: Float? = null,
+    scale: Float? = null,
+    rotationDeg: Float? = null,
+    opacity: Float? = null,
+    granularity: TextGranularity? = null,
+    easing: EasingCurve? = null,
+    layerRole: TextLayerRole? = null
+  ) {
+    applyEngineEdit {
+      updateTextOverlayProperties(
+        id = id,
+        text = text,
+        colorHex = colorHex,
+        fontSizeSp = fontSizeSp,
+        animation = animation,
+        posX = alignmentX,
+        alignmentY = alignmentY,
+        scale = scale,
+        rotationDeg = rotationDeg,
+        opacity = opacity,
+        granularity = granularity,
+        easingCurve = easing,
+        layerRole = layerRole
+      )
+    }
+  }
+
+  fun addGraphicLayer(
+    label: String,
+    emoji: String,
+    category: GraphicLayerCategory = GraphicLayerCategory.GRAPHIC,
+    colorHex: String = "#42D9A0",
+    motionPath: String = "FLOAT_ORBIT"
+  ) {
+    val item = StickerItem(
+      id = "stk_${UUID.randomUUID().toString().take(8)}",
+      label = label.take(36),
+      emoji = emoji,
+      startMs = _currentPlayheadMs.value,
+      endMs = (_currentPlayheadMs.value + 4500L).coerceAtMost(_activeProject.value.durationMs.coerceAtLeast(4500L)),
+      posX = 0.5f,
+      posY = 0.25f,
+      scale = 1.0f,
+      layerCategory = category,
+      colorHex = colorHex,
+      motionPath = motionPath,
+      easingCurve = EasingCurve.EASE_IN_OUT
+    )
+    applyEngineEdit {
+      applyExternalMutation(currentProject.copy(stickers = currentProject.stickers + item))
+    }
+    selectCanvasElement(CanvasElementType.STICKER_LAYER, item.id)
+    showSnackbar("Added ${category.displayName}: '$label'")
+  }
+
+  fun updateStickerLayerFull(
+    id: String,
+    label: String? = null,
+    emoji: String? = null,
+    posX: Float? = null,
+    posY: Float? = null,
+    scale: Float? = null,
+    rotationDeg: Float? = null,
+    opacity: Float? = null,
+    layerCategory: GraphicLayerCategory? = null,
+    colorHex: String? = null,
+    easing: EasingCurve? = null,
+    motionPath: String? = null
+  ) {
+    applyEngineEdit {
+      updateStickerLayerProperties(
+        id = id,
+        label = label,
+        emoji = emoji,
+        posX = posX,
+        posY = posY,
+        scale = scale,
+        rotationDeg = rotationDeg,
+        opacity = opacity,
+        layerCategory = layerCategory,
+        colorHex = colorHex,
+        easingCurve = easing,
+        motionPath = motionPath
+      )
+    }
+  }
+
+  fun updateAudioTrackFull(
+    trackId: String,
+    volume: Float? = null,
+    startOffsetMs: Long? = null,
+    fadeInMs: Long? = null,
+    fadeOutMs: Long? = null,
+    duckingEnabled: Boolean? = null,
+    noiseReductionEnabled: Boolean? = null,
+    eqPreset: AudioEqPreset? = null
+  ) {
+    applyEngineEdit {
+      updateAudioTrackProperties(
+        trackId = trackId,
+        volume = volume,
+        startOffsetMs = startOffsetMs,
+        fadeInMs = fadeInMs,
+        fadeOutMs = fadeOutMs,
+        duckingEnabled = duckingEnabled,
+        noiseReduction = noiseReductionEnabled,
+        eqPreset = eqPreset
+      )
+    }
+  }
+
+  fun synthesizeAndAttachProceduralAudio(subCategory: AudioSubCategory, customLabel: String = "") {
+    viewModelScope.launch {
+      val projDur = _activeProject.value.durationMs.coerceAtLeast(5000L)
+      val file = when (subCategory) {
+        AudioSubCategory.BGM -> assetGenerator.synthesizeBackgroundMusicWav("Cinematic", projDur)
+        AudioSubCategory.SFX_AMBIENT -> assetGenerator.synthesizeAmbientBedWav("Studio Warmth", durationMs = projDur)
+        AudioSubCategory.SFX_IMPACT -> assetGenerator.synthesizeCinematicImpactWav(durationMs = 1400L)
+        AudioSubCategory.SFX_WHOOSH -> assetGenerator.synthesizeWhooshWav(durationMs = 850L)
+        AudioSubCategory.SFX_CINEMATIC -> assetGenerator.synthesizeWhooshWav(durationMs = 1200L)
+        else -> assetGenerator.synthesizeWhooshWav(durationMs = 850L)
+      }
+      val isLongBed = subCategory == AudioSubCategory.BGM || subCategory == AudioSubCategory.SFX_AMBIENT
+      val durMs = if (isLongBed) projDur else 1200L
+      val offsetMs = if (isLongBed) 0L else _currentPlayheadMs.value
+      val track = AudioTrackItem(
+        id = "aud_proc_${UUID.randomUUID().toString().take(8)}",
+        name = customLabel.ifBlank { "Procedural ${subCategory.displayName}" }.take(36),
+        category = if (subCategory == AudioSubCategory.BGM) "BGM" else "SFX",
+        durationMs = durMs,
+        startOffsetMs = offsetMs,
+        volume = when (subCategory) {
+          AudioSubCategory.BGM -> 0.34f
+          AudioSubCategory.SFX_AMBIENT -> 0.22f
+          else -> 0.65f
+        },
+        audioUri = file.absolutePath,
+        waveformPoints = MediaImportHelper.extractWaveformPoints(file),
+        subCategory = subCategory,
+        fadeInMs = if (isLongBed) 800L else 60L,
+        fadeOutMs = if (isLongBed) 1100L else 160L,
+        duckingEnabled = isLongBed,
+        eqPreset = if (subCategory == AudioSubCategory.SFX_IMPACT) AudioEqPreset.CINEMA_BASS else AudioEqPreset.FLAT
+      )
+      applyEngineEdit { addAudioTrack(track) }
+      showSnackbar("Synthesized & attached ${track.name} (${durMs / 1000.0}s WAV)")
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // 21-Category Professional Asset Library & AI Asset Generation
+  // ------------------------------------------------------------------
+  fun getProfessionalAssetCatalog(): List<ProfessionalAssetItem> =
+    assetGenerator.getFullCatalog(_assets.value)
+
+  fun toggleAssetFavorite(assetId: String) {
+    val favSet = assetGenerator.toggleFavorite(assetId)
+    _catalogRefreshTick.value += 1
+    showSnackbar(if (assetId in favSet) "Added to favorite assets" else "Removed from favorites")
+  }
+
+  fun generateAiAssetInLibrary(prompt: String, category: LibraryCategory) {
+    if (prompt.isBlank()) {
+      showSnackbar("Enter a prompt to generate a ${category.displayName} asset.")
+      return
+    }
+    viewModelScope.launch {
+      val created = assetGenerator.generateCustomAssetOnDemand(prompt.trim(), category)
+      _catalogRefreshTick.value += 1
+      showSnackbar("AI Asset Generated: '${created.title}' (${created.format})")
+    }
+  }
+
+  fun addProfessionalAssetToProject(rawItem: ProfessionalAssetItem) {
+    val item = assetGenerator.materializeAssetFileIfNeeded(rawItem)
+    when (item.category) {
+      LibraryCategory.ALL,
+      LibraryCategory.BACKGROUNDS,
+      LibraryCategory.STOCK_VIDEO,
+      LibraryCategory.IMAGES_ILLUSTRATIONS,
+      LibraryCategory.AI_GENERATED_VISUALS,
+      LibraryCategory.TEXTURES_PATTERNS -> {
+        val file = if (item.localUri.isNotBlank() && File(item.localUri).exists()) {
+          File(item.localUri)
+        } else {
+          assetGenerator.generateSceneBackgroundPng(
+            sceneNumber = _activeProject.value.videoClips.size + 1,
+            title = item.title,
+            visualDescription = item.subtitle,
+            mood = item.category.displayName
+          )
+        }
+        val clip = VideoClip(
+          id = "clip_${UUID.randomUUID().toString().take(8)}",
+          name = item.title.take(28),
+          mediaUri = file.absolutePath,
+          mediaType = if (item.format.equals("MP4", ignoreCase = true)) MediaType.VIDEO else MediaType.IMAGE,
+          durationMs = item.durationMs.coerceAtLeast(4000L),
+          transition = TransitionType.CROSSFADE,
+          animation = ClipAnimationStyle.KEN_BURNS_IN,
+          backgroundStyleHex = item.accentHex
+        )
+        applyEngineEdit { addClip(clip) }
+        _selectedClipId.value = clip.id
+        showSnackbar("Added '${item.title}' to video timeline")
+      }
+      LibraryCategory.CHARACTERS_OBJECTS,
+      LibraryCategory.GRAPHICS_2D,
+      LibraryCategory.ASSETS_3D,
+      LibraryCategory.MOTION_GRAPHICS,
+      LibraryCategory.LOGOS_BRAND -> {
+        val cat = item.presetGraphicCategory ?: when (item.category) {
+          LibraryCategory.CHARACTERS_OBJECTS -> GraphicLayerCategory.CHARACTER
+          LibraryCategory.ASSETS_3D -> GraphicLayerCategory.ASSET_3D_BADGE
+          LibraryCategory.MOTION_GRAPHICS -> GraphicLayerCategory.MOTION_GRAPHIC
+          LibraryCategory.LOGOS_BRAND -> GraphicLayerCategory.LOGO
+          else -> GraphicLayerCategory.GRAPHIC
+        }
+        addGraphicLayer(
+          label = item.title,
+          emoji = item.previewEmoji,
+          category = cat,
+          colorHex = item.accentHex,
+          motionPath = "FLOAT_ORBIT"
+        )
+      }
+      LibraryCategory.ANIMATED_TITLES,
+      LibraryCategory.LOWER_THIRDS -> {
+        val isLowerThird = item.category == LibraryCategory.LOWER_THIRDS
+        val ov = TextOverlayItem(
+          id = "txt_${UUID.randomUUID().toString().take(8)}",
+          text = item.title,
+          startMs = _currentPlayheadMs.value,
+          endMs = (_currentPlayheadMs.value + item.durationMs.coerceAtLeast(3500L))
+            .coerceAtMost(_activeProject.value.durationMs.coerceAtLeast(4000L)),
+          colorHex = item.accentHex,
+          fontSizeSp = if (isLowerThird) 18 else 26,
+          isBold = true,
+          animation = item.presetTextAnimation ?: if (isLowerThird) TextAnimationStyle.SLIDE_UP else TextAnimationStyle.POP_BOUNCE,
+          posX = if (isLowerThird) 0.35f else 0.5f,
+          alignmentY = if (isLowerThird) 0.78f else 0.25f,
+          granularity = if (isLowerThird) TextGranularity.FULL_TEXT else TextGranularity.WORD_BY_WORD,
+          easingCurve = EasingCurve.SPRING_BOUNCE,
+          layerRole = item.presetTextRole ?: if (isLowerThird) TextLayerRole.LOWER_THIRD else TextLayerRole.TITLE
+        )
+        applyEngineEdit {
+          applyExternalMutation(currentProject.copy(textOverlays = currentProject.textOverlays + ov))
+        }
+        selectCanvasElement(CanvasElementType.TEXT_OVERLAY, ov.id)
+        showSnackbar("Added ${item.category.displayName} '${item.title}'")
+      }
+      LibraryCategory.TRANSITIONS -> {
+        val tr = item.presetTransition ?: TransitionType.entries.firstOrNull {
+          item.title.contains(it.displayName.substringBefore(" "), ignoreCase = true)
+        } ?: TransitionType.CROSSFADE
+        updateTransition(tr, applyAll = true)
+        showSnackbar("Applied transition '${tr.displayName}' across timeline")
+      }
+      LibraryCategory.VIDEO_EFFECTS -> {
+        val ef = item.presetEffect ?: VideoEffect.entries.firstOrNull {
+          item.title.contains(it.displayName.substringBefore(" "), ignoreCase = true)
+        } ?: VideoEffect.BLOOM_GLOW
+        setVideoEffect(ef)
+        showSnackbar("Applied visual effect '${ef.displayName}'")
+      }
+      LibraryCategory.COLOR_PRESETS_LUTS -> {
+        val lut = item.presetLut ?: ColorLutPreset.entries.firstOrNull {
+          item.title.contains(it.displayName.substringBefore(" "), ignoreCase = true)
+        } ?: ColorLutPreset.TEAL_ORANGE_CINEMA
+        updateSelectedClipColorGrading(lutPreset = lut, applyAll = true)
+        showSnackbar("Applied Color LUT '${lut.displayName}' to all scenes")
+      }
+      LibraryCategory.BACKGROUND_MUSIC,
+      LibraryCategory.SOUND_EFFECTS,
+      LibraryCategory.AMBIENT_SOUNDS,
+      LibraryCategory.WHOOSHES_IMPACTS,
+      LibraryCategory.VOICEOVERS -> {
+        val file = if (item.localUri.isNotBlank() && File(item.localUri).exists()) {
+          File(item.localUri)
+        } else {
+          when (item.category) {
+            LibraryCategory.BACKGROUND_MUSIC ->
+              assetGenerator.synthesizeBackgroundMusicWav(item.title, item.durationMs.coerceAtLeast(12000L))
+            LibraryCategory.AMBIENT_SOUNDS ->
+              assetGenerator.synthesizeAmbientBedWav(item.title, durationMs = item.durationMs.coerceAtLeast(12000L))
+            else ->
+              assetGenerator.synthesizeCinematicImpactWav(durationMs = item.durationMs.coerceAtLeast(1000L))
+          }
+        }
+        val isBed = item.category == LibraryCategory.BACKGROUND_MUSIC || item.category == LibraryCategory.AMBIENT_SOUNDS
+        val subCat = item.presetAudioSubCategory ?: when (item.category) {
+          LibraryCategory.BACKGROUND_MUSIC -> AudioSubCategory.BGM
+          LibraryCategory.AMBIENT_SOUNDS -> AudioSubCategory.SFX_AMBIENT
+          LibraryCategory.VOICEOVERS -> AudioSubCategory.VOICEOVER
+          LibraryCategory.WHOOSHES_IMPACTS -> AudioSubCategory.SFX_IMPACT
+          else -> AudioSubCategory.SFX_WHOOSH
+        }
+        val track = AudioTrackItem(
+          id = "aud_lib_${UUID.randomUUID().toString().take(8)}",
+          name = item.title.take(36),
+          category = if (item.category == LibraryCategory.BACKGROUND_MUSIC) "BGM" else "SFX",
+          durationMs = if (isBed) _activeProject.value.durationMs.coerceAtLeast(item.durationMs) else item.durationMs.coerceAtLeast(1000L),
+          startOffsetMs = if (isBed) 0L else _currentPlayheadMs.value,
+          volume = if (isBed) 0.34f else 0.7f,
+          audioUri = file.absolutePath,
+          waveformPoints = MediaImportHelper.extractWaveformPoints(file),
+          subCategory = subCat,
+          fadeInMs = if (isBed) 800L else 50L,
+          fadeOutMs = if (isBed) 1100L else 150L,
+          duckingEnabled = isBed
+        )
+        applyEngineEdit { addAudioTrack(track) }
+        showSnackbar("Attached audio '${item.title}' to project")
+      }
+      LibraryCategory.CUSTOM_UPLOADED -> {
+        val match = _assets.value.firstOrNull { it.localUri == item.localUri && it.localUri.isNotBlank() }
+        if (match != null) {
+          attachAssetToTimeline(match)
+        } else {
+          showSnackbar("Import a file from device to attach custom media.")
+        }
+      }
+    }
+  }
+
+  fun replaceSelectedWithProfessionalAsset(rawItem: ProfessionalAssetItem) {
+    val item = assetGenerator.materializeAssetFileIfNeeded(rawItem)
+    val cid = _selectedClipId.value ?: _activeProject.value.videoClips.firstOrNull()?.id
+    if (cid == null) {
+      addProfessionalAssetToProject(item)
+      return
+    }
+    val file = if (item.localUri.isNotBlank() && File(item.localUri).exists()) {
+      File(item.localUri)
+    } else {
+      assetGenerator.generateSceneBackgroundPng(
+        sceneNumber = 1,
+        title = item.title,
+        visualDescription = item.subtitle,
+        mood = item.category.displayName
+      )
+    }
+    applyEngineEdit {
+      replaceClipMedia(
+        clipId = cid,
+        newName = item.title,
+        mediaUri = file.absolutePath,
+        mediaType = if (item.format.equals("MP4", ignoreCase = true)) MediaType.VIDEO else MediaType.IMAGE,
+        durationMs = item.durationMs.coerceAtLeast(4000L)
+      )
+    }
+    showSnackbar("Replaced selected scene media with '${item.title}'")
+  }
+
+  // ------------------------------------------------------------------
   // Real Media, Audio, SRT & Editable Project Package Import / Export
   // ------------------------------------------------------------------
   fun importVisualMedia(uri: Uri, asCover: Boolean = false, asOverlay: Boolean = false) {
@@ -1206,23 +1725,36 @@ class MotionLabViewModel(
   }
 
   // ------------------------------------------------------------------
-  // Real Autonomous Production Pipeline
+  // Real Autonomous Production Pipeline & 10-Capability Agent Permissions
   // ------------------------------------------------------------------
+  fun toggleProductionAgentPermission(permission: ProductionAgentPermission) {
+    val cur = _agentPermissions.value.toMutableSet()
+    if (permission in cur) cur.remove(permission) else cur.add(permission)
+    _agentPermissions.value = cur
+  }
+
   fun startAutonomousProduction(brief: CreativeBrief) {
     if (!licenseService.hasPermission(_licenseState.value, FeaturePermission.AI_VIDEO_CREATION)) {
       showSnackbar("Autonomous AI Video Creation permission is disabled for your account.")
       return
     }
+    val existingToPreserve = _activeProject.value.takeIf { it.hasContent }
+    val activePerms = _agentPermissions.value
+
     productionCoroutineJob?.cancel()
     _isProductionPaused.value = false
     productionCoroutineJob = viewModelScope.launch {
-      productionAgent.runAutonomousProduction(brief) { _isProductionPaused.value }
+      productionAgent.runAutonomousProduction(
+        brief = brief,
+        enabledPermissions = activePerms,
+        existingProjectForManualPreservation = existingToPreserve
+      ) { _isProductionPaused.value }
         .collect { job ->
           _productionJob.value = job
           if (job.status == ProductionStatus.COMPLETED && job.generatedProject != null) {
             loadProjectIntoEditor(job.generatedProject, navigate = false)
             saveActiveProjectToCloud(forceCreate = true)
-            repository.logAuditEvent("AI_PRODUCTION", "Generated '${job.generatedProject.title}' via Gemini")
+            repository.logAuditEvent("AI_PRODUCTION", "Generated '${job.generatedProject.title}' via Autonomous Production Agent")
           }
         }
     }
@@ -1450,6 +1982,13 @@ class MotionLabViewModel(
     applyEngineEdit { applyExternalMutation(fixed) }
     runQualityInspection()
     showSnackbar("Applied auto-fix for: ${issue.title}")
+  }
+
+  fun autoFixAllQualityIssues() {
+    val fixed = qualityInspector.applyAllAutoFixes(_activeProject.value)
+    applyEngineEdit { applyExternalMutation(fixed) }
+    runQualityInspection()
+    showSnackbar("Completed 12-Point Auto-Fix across visuals, audio, animations & color grading!")
   }
 
   fun openExportDialog() {

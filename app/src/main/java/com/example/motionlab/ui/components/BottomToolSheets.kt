@@ -7,6 +7,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -49,9 +50,14 @@ fun BottomToolPanel(
     color = MotionLabSurface,
     modifier = Modifier
       .fillMaxWidth()
+      .heightIn(max = 290.dp)
       .border(1.dp, MotionLabBorder, RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
   ) {
-    Column(modifier = Modifier.padding(14.dp)) {
+    Column(
+      modifier = Modifier
+        .padding(14.dp)
+        .verticalScroll(rememberScrollState())
+    ) {
       Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -64,12 +70,12 @@ fun BottomToolPanel(
           fontWeight = FontWeight.ExtraBold,
           letterSpacing = 0.8.sp
         )
-        IconButton(onClick = onClose, modifier = Modifier.size(36.dp)) {
+        IconButton(onClick = onClose, modifier = Modifier.size(32.dp)) {
           Icon(Icons.Filled.Close, contentDescription = "Close Tool", tint = MotionLabTextSecondary)
         }
       }
 
-      Spacer(modifier = Modifier.height(8.dp))
+      Spacer(modifier = Modifier.height(6.dp))
 
       when (activeTool) {
         ActiveEditorTool.TRIM -> TrimToolContent(selectedClip, viewModel, onPickVisualMedia)
@@ -110,6 +116,9 @@ private fun TrimToolContent(
     ) {
       ToolActionButton("Split", Icons.Filled.ContentCut) { viewModel.splitClipAtPlayhead() }
       ToolActionButton("Import Clip", Icons.Filled.AddPhotoAlternate) { onPickVisualMedia() }
+      ToolActionButton("Asset Lib", Icons.Filled.Collections) {
+        viewModel.navigateTo(com.example.motionlab.viewmodel.ScreenDestination.ASSET_LIBRARY)
+      }
       ToolActionButton("Move Left", Icons.AutoMirrored.Filled.ArrowBack) { viewModel.reorderSelectedClip(true) }
       ToolActionButton("Move Right", Icons.AutoMirrored.Filled.ArrowForward) { viewModel.reorderSelectedClip(false) }
       ToolActionButton("Duplicate", Icons.Filled.ContentCopy) { viewModel.duplicateSelectedClip() }
@@ -147,52 +156,112 @@ private fun AudioToolContent(
   viewModel: MotionLabViewModel,
   onPickAudioFile: () -> Unit
 ) {
+  var editingTrackId by remember { mutableStateOf<String?>(null) }
+  val selectedTrack = project.audioTracks.firstOrNull { it.id == editingTrackId } ?: project.audioTracks.firstOrNull()
+
   Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
       Button(
         onClick = onPickAudioFile,
         colors = ButtonDefaults.buttonColors(containerColor = MotionLabPrimary)
       ) {
         Icon(Icons.Filled.AudioFile, contentDescription = null, modifier = Modifier.size(16.dp))
         Spacer(modifier = Modifier.width(6.dp))
-        Text("Import MP3 / WAV / M4A", fontSize = 12.sp)
+        Text("Import Audio", fontSize = 11.sp)
       }
       OutlinedButton(onClick = { viewModel.navigateTo(com.example.motionlab.viewmodel.ScreenDestination.AUDIO_SRT_STUDIO) }) {
-        Text("Voiceover Studio", color = MotionLabAccent, fontSize = 12.sp)
+        Text("Voiceover Studio", color = MotionLabAccent, fontSize = 11.sp)
+      }
+      OutlinedButton(onClick = { viewModel.synthesizeAndAttachProceduralAudio(AudioSubCategory.BGM, "Cinematic BGM") }) {
+        Text("+ BGM", color = MotionLabAccent, fontSize = 11.sp)
+      }
+      OutlinedButton(onClick = { viewModel.synthesizeAndAttachProceduralAudio(AudioSubCategory.SFX_WHOOSH, "Transition Whoosh") }) {
+        Text("+ Whoosh SFX", color = MotionLabAccent, fontSize = 11.sp)
+      }
+      OutlinedButton(onClick = { viewModel.synthesizeAndAttachProceduralAudio(AudioSubCategory.SFX_IMPACT, "Sub-Bass Impact") }) {
+        Text("+ Impact SFX", color = MotionLabAccent, fontSize = 11.sp)
+      }
+      OutlinedButton(onClick = { viewModel.synthesizeAndAttachProceduralAudio(AudioSubCategory.SFX_AMBIENT, "Ambient Bed") }) {
+        Text("+ Ambience", color = MotionLabAccent, fontSize = 11.sp)
       }
     }
 
     if (project.audioTracks.isEmpty()) {
-      Text("No audio tracks attached yet. Import audio or synthesize a TTS voiceover.", color = MotionLabTextMuted, fontSize = 12.sp)
+      Text("No audio tracks attached yet. Tap '+ BGM', '+ Whoosh SFX', or 'Voiceover Studio' above.", color = MotionLabTextMuted, fontSize = 12.sp)
     } else {
       project.audioTracks.forEach { aud ->
-        Row(
+        val isFocused = selectedTrack?.id == aud.id
+        Column(
           modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
             .background(MotionLabElevated)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-          verticalAlignment = Alignment.CenterVertically
+            .border(if (isFocused) 1.dp else 0.dp, if (isFocused) MotionLabAccent else Color.Transparent, RoundedCornerShape(10.dp))
+            .clickable { editingTrackId = aud.id }
+            .padding(horizontal = 10.dp, vertical = 6.dp)
         ) {
-          Column(modifier = Modifier.weight(1f)) {
-            Text("${aud.name} (${aud.category})", color = MotionLabTextMain, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            Slider(
-              value = aud.volume,
-              onValueChange = { viewModel.updateAudioVolume(aud.id, it) },
-              valueRange = 0f..1f,
-              modifier = Modifier.height(24.dp),
-              colors = SliderDefaults.colors(thumbColor = MotionLabAccent, activeTrackColor = MotionLabPrimary)
-            )
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                "${aud.name} (${aud.subCategory.displayName}) • ${(aud.volume * 100).toInt()}%",
+                color = MotionLabTextMain,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold
+              )
+              Slider(
+                value = aud.volume,
+                onValueChange = { viewModel.updateAudioVolume(aud.id, it) },
+                valueRange = 0f..1f,
+                modifier = Modifier.height(22.dp),
+                colors = SliderDefaults.colors(thumbColor = MotionLabAccent, activeTrackColor = MotionLabPrimary)
+              )
+            }
+            IconButton(onClick = { viewModel.toggleAudioMute(aud.id) }, modifier = Modifier.size(32.dp)) {
+              Icon(
+                if (aud.isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                contentDescription = "Mute Track",
+                tint = if (aud.isMuted) MotionLabError else MotionLabAccent
+              )
+            }
+            IconButton(onClick = { viewModel.deleteAudioTrack(aud.id) }, modifier = Modifier.size(32.dp)) {
+              Icon(Icons.Filled.Delete, contentDescription = "Delete Track", tint = MotionLabTextMuted)
+            }
           }
-          IconButton(onClick = { viewModel.toggleAudioMute(aud.id) }) {
-            Icon(
-              if (aud.isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
-              contentDescription = "Mute Track",
-              tint = if (aud.isMuted) MotionLabError else MotionLabAccent
-            )
-          }
-          IconButton(onClick = { viewModel.deleteAudioTrack(aud.id) }) {
-            Icon(Icons.Filled.Delete, contentDescription = "Delete Track", tint = MotionLabTextMuted)
+
+          if (isFocused) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              FilterChip(
+                selected = aud.duckingEnabled,
+                onClick = { viewModel.updateAudioTrackFull(aud.id, duckingEnabled = !aud.duckingEnabled) },
+                label = { Text("Auto-Duck", fontSize = 10.sp) }
+              )
+              FilterChip(
+                selected = aud.noiseReduction,
+                onClick = { viewModel.updateAudioTrackFull(aud.id, noiseReductionEnabled = !aud.noiseReduction) },
+                label = { Text("Clean NR", fontSize = 10.sp) }
+              )
+              FilterChip(
+                selected = aud.fadeInMs > 0L,
+                onClick = {
+                  val nextFade = if (aud.fadeInMs > 0L) 0L else 600L
+                  viewModel.updateAudioTrackFull(aud.id, fadeInMs = nextFade, fadeOutMs = nextFade)
+                },
+                label = { Text("Fade In/Out (${aud.fadeInMs}ms)", fontSize = 10.sp) }
+              )
+              AudioEqPreset.entries.forEach { eq ->
+                FilterChip(
+                  selected = aud.eqPreset == eq,
+                  onClick = { viewModel.updateAudioTrackFull(aud.id, eqPreset = eq) },
+                  label = { Text(eq.displayName, fontSize = 10.sp) }
+                )
+              }
+            }
           }
         }
       }
@@ -205,36 +274,105 @@ private fun TextToolContent(project: MotionLabProject, viewModel: MotionLabViewM
   var textInput by remember { mutableStateOf("") }
   var selectedAnim by remember { mutableStateOf(TextAnimationStyle.POP_BOUNCE) }
   var selectedColor by remember { mutableStateOf("#FFFFFF") }
-  val colors = listOf("#FFFFFF", "#42D9A0", "#F59E0B", "#FF5252", "#00E5FF")
+  var selectedRole by remember { mutableStateOf(TextLayerRole.TITLE) }
+  var selectedGranularity by remember { mutableStateOf(TextGranularity.WORD_BY_WORD) }
+  var selectedEasing by remember { mutableStateOf(EasingCurve.SPRING_BOUNCE) }
+  var editingTextId by remember { mutableStateOf<String?>(null) }
+
+  val colors = listOf("#FFFFFF", "#42D9A0", "#F59E0B", "#FF5252", "#00E5FF", "#E040FB")
+  val editingOverlay = project.textOverlays.firstOrNull { it.id == editingTextId }
 
   Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
       OutlinedTextField(
         value = textInput,
         onValueChange = { textInput = it },
-        placeholder = { Text("Enter title or caption...", fontSize = 12.sp) },
+        placeholder = { Text(if (editingOverlay != null) "Edit '${editingOverlay.text}'..." else "Enter title, lower-third or caption...", fontSize = 12.sp) },
         singleLine = true,
         modifier = Modifier.weight(1f)
       )
       Button(
         onClick = {
-          if (textInput.isNotBlank()) {
-            viewModel.addTextOverlay(textInput, selectedColor, selectedAnim)
+          if (editingOverlay != null && textInput.isNotBlank()) {
+            viewModel.updateTextOverlayFull(
+              id = editingOverlay.id,
+              text = textInput,
+              colorHex = selectedColor,
+              animation = selectedAnim,
+              granularity = selectedGranularity,
+              easing = selectedEasing,
+              layerRole = selectedRole
+            )
+            textInput = ""
+          } else if (textInput.isNotBlank()) {
+            val alignY = when (selectedRole) {
+              TextLayerRole.TITLE -> 0.24f
+              TextLayerRole.LOWER_THIRD -> 0.78f
+              TextLayerRole.CAPTION -> 0.84f
+              TextLayerRole.KINETIC_TYPOGRAPHY -> 0.48f
+            }
+            viewModel.addTextOverlay(textInput, selectedColor, selectedAnim, alignY)
+            project.textOverlays.lastOrNull()?.let { newest ->
+              viewModel.updateTextOverlayFull(
+                id = newest.id,
+                granularity = selectedGranularity,
+                easing = selectedEasing,
+                layerRole = selectedRole
+              )
+            }
             textInput = ""
           }
         },
         colors = ButtonDefaults.buttonColors(containerColor = MotionLabPrimary)
       ) {
-        Text("Add")
+        Text(if (editingOverlay != null) "Update" else "Add")
       }
     }
 
+    // Role & Granularity Row
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+      TextLayerRole.entries.forEach { role ->
+        FilterChip(
+          selected = selectedRole == role,
+          onClick = {
+            selectedRole = role
+            editingOverlay?.let { viewModel.updateTextOverlayFull(it.id, layerRole = role) }
+          },
+          label = { Text(role.displayName, fontSize = 10.sp) }
+        )
+      }
+      TextGranularity.entries.forEach { gran ->
+        FilterChip(
+          selected = selectedGranularity == gran,
+          onClick = {
+            selectedGranularity = gran
+            editingOverlay?.let { viewModel.updateTextOverlayFull(it.id, granularity = gran) }
+          },
+          label = { Text(gran.displayName, fontSize = 10.sp) }
+        )
+      }
+    }
+
+    // Animation & Easing Row
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
       TextAnimationStyle.entries.forEach { st ->
         FilterChip(
           selected = selectedAnim == st,
-          onClick = { selectedAnim = st },
-          label = { Text(st.displayName, fontSize = 11.sp) }
+          onClick = {
+            selectedAnim = st
+            editingOverlay?.let { viewModel.updateTextOverlayFull(it.id, animation = st) }
+          },
+          label = { Text(st.displayName, fontSize = 10.sp) }
+        )
+      }
+      EasingCurve.entries.forEach { curve ->
+        FilterChip(
+          selected = selectedEasing == curve,
+          onClick = {
+            selectedEasing = curve
+            editingOverlay?.let { viewModel.updateTextOverlayFull(it.id, easing = curve) }
+          },
+          label = { Text(curve.displayName, fontSize = 10.sp) }
         )
       }
     }
@@ -244,11 +382,14 @@ private fun TextToolContent(project: MotionLabProject, viewModel: MotionLabViewM
       colors.forEach { hex ->
         Box(
           modifier = Modifier
-            .size(24.dp)
+            .size(22.dp)
             .clip(RoundedCornerShape(6.dp))
             .background(Color(android.graphics.Color.parseColor(hex)))
             .border(if (selectedColor == hex) 2.dp else 1.dp, MotionLabAccent, RoundedCornerShape(6.dp))
-            .clickable { selectedColor = hex }
+            .clickable {
+              selectedColor = hex
+              editingOverlay?.let { viewModel.updateTextOverlayFull(it.id, colorHex = hex) }
+            }
         )
       }
     }
@@ -256,10 +397,37 @@ private fun TextToolContent(project: MotionLabProject, viewModel: MotionLabViewM
     if (project.textOverlays.isNotEmpty()) {
       Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
         project.textOverlays.forEach { ov ->
-          InputChip(
-            selected = false,
-            onClick = { viewModel.deleteTextOverlay(ov.id) },
-            label = { Text("${ov.text.take(16)} ×", fontSize = 11.sp) }
+          val isEditing = editingTextId == ov.id
+          FilterChip(
+            selected = isEditing,
+            onClick = {
+              if (isEditing) {
+                editingTextId = null
+                textInput = ""
+              } else {
+                editingTextId = ov.id
+                textInput = ov.text
+                selectedColor = ov.colorHex
+                selectedAnim = ov.animation
+                selectedGranularity = ov.granularity
+                selectedEasing = ov.easingCurve
+                selectedRole = ov.layerRole
+                viewModel.selectCanvasElement(CanvasElementType.TEXT_OVERLAY, ov.id)
+              }
+            },
+            label = { Text("${ov.text.take(16)} (${ov.granularity.displayName})", fontSize = 10.sp) },
+            trailingIcon = {
+              Icon(
+                Icons.Filled.Close,
+                contentDescription = "Delete Text",
+                modifier = Modifier
+                  .size(14.dp)
+                  .clickable {
+                    if (editingTextId == ov.id) editingTextId = null
+                    viewModel.deleteTextOverlay(ov.id)
+                  }
+              )
+            }
           )
         }
       }
@@ -317,35 +485,84 @@ private fun SubtitlesToolContent(
 
 @Composable
 private fun StickersToolContent(project: MotionLabProject, viewModel: MotionLabViewModel) {
+  var selectedCategory by remember { mutableStateOf(GraphicLayerCategory.GRAPHIC) }
+  var selectedMotionPath by remember { mutableStateOf("FLOAT_ORBIT") }
+
   val palette = listOf(
-    "Spark" to "✨", "Fire" to "🔥", "Action" to "🎬", "Star" to "⭐",
-    "Rocket" to "🚀", "Idea" to "💡", "Subscribe" to "🔔", "Heart" to "💚"
+    Triple("Spark", "✨", GraphicLayerCategory.MOTION_GRAPHIC),
+    Triple("Fire", "🔥", GraphicLayerCategory.MOTION_GRAPHIC),
+    Triple("Creator Host", "🧑‍💻", GraphicLayerCategory.CHARACTER),
+    Triple("AI Robot", "🤖", GraphicLayerCategory.CHARACTER),
+    Triple("3D Cube", "🧊", GraphicLayerCategory.ASSET_3D_BADGE),
+    Triple("Brand Badge", "🛡️", GraphicLayerCategory.LOGO),
+    Triple("Neon Frame", "💠", GraphicLayerCategory.SHAPE),
+    Triple("Rocket", "🚀", GraphicLayerCategory.OBJECT),
+    Triple("Camera", "🎬", GraphicLayerCategory.ILLUSTRATION),
+    Triple("Idea", "💡", GraphicLayerCategory.GRAPHIC)
   )
+
   Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+      GraphicLayerCategory.entries.forEach { cat ->
+        FilterChip(
+          selected = selectedCategory == cat,
+          onClick = { selectedCategory = cat },
+          label = { Text(cat.displayName, fontSize = 10.sp) }
+        )
+      }
+    }
+
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+      listOf("FLOAT_ORBIT" to "Orbit Float", "PULSE_BEAT" to "Beat Pulse", "SLIDE_HORIZONTAL" to "Slide Drift", "NONE" to "Static").forEach { (id, label) ->
+        FilterChip(
+          selected = selectedMotionPath == id,
+          onClick = { selectedMotionPath = id },
+          label = { Text(label, fontSize = 10.sp) }
+        )
+      }
+    }
+
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
-      palette.forEach { (label, emoji) ->
+      palette.forEach { (label, emoji, defaultCat) ->
         Surface(
           shape = RoundedCornerShape(12.dp),
           color = MotionLabElevated,
-          modifier = Modifier.clickable { viewModel.addSticker(label, emoji) }
+          modifier = Modifier.clickable {
+            viewModel.addGraphicLayer(
+              label = label,
+              emoji = emoji,
+              category = selectedCategory.takeIf { it != GraphicLayerCategory.GRAPHIC } ?: defaultCat,
+              motionPath = selectedMotionPath
+            )
+          }
         ) {
           Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
           ) {
-            Text(emoji, fontSize = 22.sp)
+            Text(emoji, fontSize = 20.sp)
             Text(label, color = MotionLabTextSecondary, fontSize = 10.sp)
           }
         }
       }
     }
+
     if (project.stickers.isNotEmpty()) {
       Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
         project.stickers.forEach { st ->
           InputChip(
             selected = false,
-            onClick = { viewModel.deleteSticker(st.id) },
-            label = { Text("${st.emoji} ${st.label} ×", fontSize = 11.sp) }
+            onClick = { viewModel.selectCanvasElement(CanvasElementType.STICKER_LAYER, st.id) },
+            label = { Text("${st.emoji} ${st.label} (${st.layerCategory.displayName})", fontSize = 10.sp) },
+            trailingIcon = {
+              Icon(
+                Icons.Filled.Close,
+                contentDescription = "Remove Layer",
+                modifier = Modifier
+                  .size(14.dp)
+                  .clickable { viewModel.deleteSticker(st.id) }
+              )
+            }
           )
         }
       }
@@ -540,28 +757,111 @@ private fun MaskToolContent(project: MotionLabProject, viewModel: MotionLabViewM
 @Composable
 private fun AdjustToolContent(clip: VideoClip?, viewModel: MotionLabViewModel) {
   if (clip == null) {
-    Text("Select a clip on the timeline to adjust color grading.", color = MotionLabTextMuted, fontSize = 12.sp)
+    Text("Select a clip on the timeline to adjust color grading & LUTs.", color = MotionLabTextMuted, fontSize = 12.sp)
     return
   }
-  Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-    Text("Brightness: ${(clip.brightness * 100).toInt()}%", color = MotionLabTextSecondary, fontSize = 11.sp)
-    Slider(
-      value = clip.brightness,
-      onValueChange = { viewModel.updateAdjustments(it, clip.contrast, clip.saturation) },
-      valueRange = 0.5f..1.6f
-    )
-    Text("Contrast: ${(clip.contrast * 100).toInt()}%", color = MotionLabTextSecondary, fontSize = 11.sp)
-    Slider(
-      value = clip.contrast,
-      onValueChange = { viewModel.updateAdjustments(clip.brightness, it, clip.saturation) },
-      valueRange = 0.5f..1.6f
-    )
-    Text("Saturation: ${(clip.saturation * 100).toInt()}%", color = MotionLabTextSecondary, fontSize = 11.sp)
-    Slider(
-      value = clip.saturation,
-      onValueChange = { viewModel.updateAdjustments(clip.brightness, clip.contrast, it) },
-      valueRange = 0f..1.8f
-    )
+  Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Text("Color LUT Preset:", color = MotionLabTextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+      ColorLutPreset.entries.forEach { lut ->
+        FilterChip(
+          selected = clip.lutPreset == lut,
+          onClick = { viewModel.updateSelectedClipColorGrading(lutPreset = lut) },
+          label = { Text(lut.displayName, fontSize = 10.sp) }
+        )
+      }
+    }
+
+    Text("Exposure / Brightness: ${(clip.brightness * 100).toInt()}% • Contrast: ${(clip.contrast * 100).toInt()}%", color = MotionLabTextSecondary, fontSize = 10.sp)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      Slider(
+        value = clip.brightness,
+        onValueChange = { viewModel.updateSelectedClipColorGrading(brightness = it) },
+        valueRange = 0.5f..1.6f,
+        modifier = Modifier.weight(1f)
+      )
+      Slider(
+        value = clip.contrast,
+        onValueChange = { viewModel.updateSelectedClipColorGrading(contrast = it) },
+        valueRange = 0.5f..1.6f,
+        modifier = Modifier.weight(1f)
+      )
+    }
+
+    Text("Saturation: ${(clip.saturation * 100).toInt()}% • Temp: ${String.format("%.1f", clip.temperature)}", color = MotionLabTextSecondary, fontSize = 10.sp)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      Slider(
+        value = clip.saturation,
+        onValueChange = { viewModel.updateSelectedClipColorGrading(saturation = it) },
+        valueRange = 0f..1.8f,
+        modifier = Modifier.weight(1f)
+      )
+      Slider(
+        value = clip.temperature,
+        onValueChange = { viewModel.updateSelectedClipColorGrading(temperature = it) },
+        valueRange = -1f..1f,
+        modifier = Modifier.weight(1f)
+      )
+    }
+
+    Text("Highlights: ${String.format("%.2f", clip.highlights)} • Shadows: ${String.format("%.2f", clip.shadows)}", color = MotionLabTextSecondary, fontSize = 10.sp)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      Slider(
+        value = clip.highlights,
+        onValueChange = { viewModel.updateSelectedClipColorGrading(highlights = it) },
+        valueRange = -0.8f..0.8f,
+        modifier = Modifier.weight(1f)
+      )
+      Slider(
+        value = clip.shadows,
+        onValueChange = { viewModel.updateSelectedClipColorGrading(shadows = it) },
+        valueRange = -0.8f..0.8f,
+        modifier = Modifier.weight(1f)
+      )
+    }
+
+    Text("Vignette: ${(clip.vignetteIntensity * 100).toInt()}% • Grain: ${(clip.grainIntensity * 100).toInt()}% • Bloom: ${(clip.bloomIntensity * 100).toInt()}%", color = MotionLabTextSecondary, fontSize = 10.sp)
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+      Slider(
+        value = clip.vignetteIntensity,
+        onValueChange = { viewModel.updateSelectedClipColorGrading(vignetteIntensity = it) },
+        valueRange = 0f..1f,
+        modifier = Modifier.weight(1f)
+      )
+      Slider(
+        value = clip.grainIntensity,
+        onValueChange = { viewModel.updateSelectedClipColorGrading(grainIntensity = it) },
+        valueRange = 0f..1f,
+        modifier = Modifier.weight(1f)
+      )
+      Slider(
+        value = clip.bloomIntensity,
+        onValueChange = { viewModel.updateSelectedClipColorGrading(bloomIntensity = it) },
+        valueRange = 0f..1f,
+        modifier = Modifier.weight(1f)
+      )
+    }
+
+    OutlinedButton(
+      onClick = {
+        viewModel.updateSelectedClipColorGrading(
+          brightness = clip.brightness,
+          contrast = clip.contrast,
+          saturation = clip.saturation,
+          highlights = clip.highlights,
+          shadows = clip.shadows,
+          temperature = clip.temperature,
+          tint = clip.tint,
+          lutPreset = clip.lutPreset,
+          vignetteIntensity = clip.vignetteIntensity,
+          grainIntensity = clip.grainIntensity,
+          bloomIntensity = clip.bloomIntensity,
+          applyAll = true
+        )
+      }
+    ) {
+      Text("Apply Color Grade & LUT to All Scenes", color = MotionLabAccent, fontSize = 11.sp)
+    }
   }
 }
 

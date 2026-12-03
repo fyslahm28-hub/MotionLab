@@ -6,13 +6,13 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
-import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -22,11 +22,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.motionlab.model.*
@@ -34,6 +38,7 @@ import com.example.motionlab.service.MediaImportHelper
 import com.example.motionlab.ui.theme.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 @Composable
@@ -42,11 +47,17 @@ fun VideoPreviewBox(
   playheadMs: Long,
   isPlaying: Boolean,
   isFullscreen: Boolean,
+  selectedElementType: CanvasElementType = CanvasElementType.VIDEO_CLIP,
+  selectedElementId: String? = null,
+  onSelectElement: (CanvasElementType, String?) -> Unit = { _, _ -> },
+  onDragElement: (CanvasElementType, String, Float, Float) -> Unit = { _, _, _, _ -> },
   onTogglePlay: () -> Unit,
   onToggleFullscreen: () -> Unit,
   onResolutionClick: () -> Unit,
   modifier: Modifier = Modifier
 ) {
+  var canvasSize by remember { mutableStateOf(IntSize(1, 1)) }
+
   // Determine active clip and local progress
   val activeInfo = remember(project.videoClips, playheadMs) {
     var cursor = 0L
@@ -95,27 +106,33 @@ fun VideoPreviewBox(
 
   val colorFilter = remember(
     activeClip?.filter,
+    activeClip?.lutPreset,
     activeClip?.brightness,
     activeClip?.contrast,
-    activeClip?.saturation
+    activeClip?.saturation,
+    activeClip?.highlights,
+    activeClip?.shadows,
+    activeClip?.temperature,
+    activeClip?.tint
   ) {
     activeClip?.let { buildComposeColorFilter(it) }
   }
 
-  // Compute live animation + transition scale/offset/alpha
+  // Compute live animation + transition scale/offset/alpha with easing
   val (animScale, animTx, animAlpha) = remember(activeClip, clipProgress) {
     if (activeClip == null) Triple(1f, 0f, 1f)
     else {
+      val easedProgress = activeClip.easingCurve.evaluate(clipProgress)
       var s = activeClip.scale
-      var tx = 0f
-      var alpha = 1f
+      var tx = (activeClip.posX - 0.5f) * 180f
+      var alpha = activeClip.opacity.coerceIn(0.05f, 1f)
       when (activeClip.animation) {
-        ClipAnimationStyle.KEN_BURNS_IN -> s *= (1f + 0.14f * clipProgress)
-        ClipAnimationStyle.KEN_BURNS_OUT -> s *= (1.14f - 0.14f * clipProgress)
-        ClipAnimationStyle.PAN_LEFT -> { s *= 1.12f; tx = -28f * clipProgress }
-        ClipAnimationStyle.PAN_RIGHT -> { s *= 1.12f; tx = 28f * clipProgress }
+        ClipAnimationStyle.KEN_BURNS_IN -> s *= (1f + 0.14f * easedProgress)
+        ClipAnimationStyle.KEN_BURNS_OUT -> s *= (1.14f - 0.14f * easedProgress)
+        ClipAnimationStyle.PAN_LEFT -> { s *= 1.12f; tx -= 28f * easedProgress }
+        ClipAnimationStyle.PAN_RIGHT -> { s *= 1.12f; tx += 28f * easedProgress }
         ClipAnimationStyle.FADE_IN_OUT -> {
-          alpha = when {
+          alpha *= when {
             clipProgress < 0.15f -> clipProgress / 0.15f
             clipProgress > 0.85f -> (1f - clipProgress) / 0.15f
             else -> 1f
@@ -152,6 +169,14 @@ fun VideoPreviewBox(
     project.subtitles.firstOrNull { playheadMs in it.startMs..it.endMs }
   }
 
+  val parsedBgColor = remember(activeClip?.backgroundStyleHex) {
+    try {
+      Color(android.graphics.Color.parseColor(activeClip?.backgroundStyleHex ?: "#0E2920"))
+    } catch (_: Exception) {
+      Color(0xFF0E2920)
+    }
+  }
+
   Box(
     modifier = modifier
       .fillMaxWidth()
@@ -159,10 +184,16 @@ fun VideoPreviewBox(
         if (isFullscreen) Modifier.fillMaxHeight()
         else Modifier.aspectRatio(project.aspectRatio.ratio.coerceIn(0.65f, 1.85f))
       )
+      .onSizeChanged { canvasSize = it }
       .clip(RoundedCornerShape(16.dp))
       .background(Color(0xFF060C0A))
       .border(1.dp, MotionLabBorder, RoundedCornerShape(16.dp))
-      .clickable { onTogglePlay() }
+      .clickable {
+        if (activeClip != null) {
+          onSelectElement(CanvasElementType.VIDEO_CLIP, activeClip.id)
+        }
+        onTogglePlay()
+      }
       .testTag("video_preview_box"),
     contentAlignment = Alignment.Center
   ) {
@@ -189,6 +220,7 @@ fun VideoPreviewBox(
               scaleX = animScale
               scaleY = animScale
               translationX = animTx
+              translationY = ((activeClip?.posY ?: 0.5f) - 0.5f) * 140f
               rotationZ = activeClip?.rotationDeg ?: 0f
               alpha = animAlpha
             }
@@ -205,6 +237,7 @@ fun VideoPreviewBox(
               scaleX = animScale
               scaleY = animScale
               translationX = animTx
+              translationY = (activeClip.posY - 0.5f) * 140f
               rotationZ = activeClip.rotationDeg
               alpha = animAlpha
             }
@@ -215,13 +248,14 @@ fun VideoPreviewBox(
             .fillMaxSize()
             .background(
               Brush.linearGradient(
-                listOf(Color(0xFF0E2920), Color(0xFF0A1B16), Color(0xFF133329))
+                listOf(parsedBgColor, Color(0xFF0A1B16), parsedBgColor.copy(alpha = 0.75f))
               )
             )
             .graphicsLayer {
               scaleX = animScale
               scaleY = animScale
               translationX = animTx
+              translationY = (activeClip.posY - 0.5f) * 140f
               rotationZ = activeClip.rotationDeg
               alpha = animAlpha
             },
@@ -230,14 +264,14 @@ fun VideoPreviewBox(
           Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(16.dp)) {
             Text(
               text = activeClip.name,
-              color = MotionLabAccent.copy(alpha = 0.85f),
+              color = MotionLabAccent.copy(alpha = 0.9f),
               fontSize = 13.sp,
               fontWeight = FontWeight.SemiBold,
               textAlign = TextAlign.Center
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-              text = "Import video or photo to attach footage",
+              text = "Scene Background • Tap or drag elements to edit",
               color = MotionLabTextMuted,
               fontSize = 11.sp,
               textAlign = TextAlign.Center
@@ -267,18 +301,41 @@ fun VideoPreviewBox(
         )
       }
 
-      // Video Effect Canvas overlay
-      if (project.activeEffect != VideoEffect.NONE) {
+      // Global & Per-Clip Visual FX Canvas overlay (Vignette, Bloom, Film Grain, Scanlines, Glitch)
+      val vigAlpha = maxOf(
+        if (project.activeEffect == VideoEffect.VIGNETTE) 0.65f else 0f,
+        (activeClip?.vignetteIntensity ?: 0f) * 0.72f
+      )
+      val bloomAlpha = maxOf(
+        if (project.activeEffect == VideoEffect.BLOOM_GLOW) 0.14f else 0f,
+        (activeClip?.bloomIntensity ?: 0f) * 0.22f
+      )
+      val grainAlpha = maxOf(
+        if (project.activeEffect == VideoEffect.FILM_GRAIN) 0.18f else 0f,
+        (activeClip?.grainIntensity ?: 0f) * 0.26f
+      )
+
+      if (project.activeEffect != VideoEffect.NONE || vigAlpha > 0.01f || bloomAlpha > 0.01f || grainAlpha > 0.01f) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-          when (project.activeEffect) {
-            VideoEffect.VIGNETTE -> {
-              drawRect(
-                brush = Brush.radialGradient(
-                  colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.65f)),
-                  radius = size.maxDimension * 0.65f
-                )
+          if (vigAlpha > 0.01f) {
+            drawRect(
+              brush = Brush.radialGradient(
+                colors = listOf(Color.Transparent, Color.Black.copy(alpha = vigAlpha)),
+                radius = size.maxDimension * 0.65f
               )
+            )
+          }
+          if (bloomAlpha > 0.01f) {
+            drawRect(color = Color(0xFFFFF4DC).copy(alpha = bloomAlpha))
+          }
+          if (grainAlpha > 0.01f) {
+            for (i in 0..35) {
+              val gx = ((playheadMs * 19 + i * 73) % size.width.toInt().coerceAtLeast(1)).toFloat()
+              val gy = ((playheadMs * 11 + i * 41) % size.height.toInt().coerceAtLeast(1)).toFloat()
+              drawCircle(Color.White.copy(alpha = grainAlpha), radius = 1.5f, center = Offset(gx, gy))
             }
+          }
+          when (project.activeEffect) {
             VideoEffect.SCANLINES -> {
               var y = 0f
               while (y < size.height) {
@@ -294,61 +351,140 @@ fun VideoPreviewBox(
                 size = androidx.compose.ui.geometry.Size(size.width, 10f)
               )
             }
-            VideoEffect.BLOOM_GLOW -> {
-              drawRect(color = Color(0xFFFFF4DC).copy(alpha = 0.14f))
-            }
-            VideoEffect.FILM_GRAIN -> {
-              for (i in 0..35) {
-                val gx = ((playheadMs * 19 + i * 73) % size.width.toInt().coerceAtLeast(1)).toFloat()
-                val gy = ((playheadMs * 11 + i * 41) % size.height.toInt().coerceAtLeast(1)).toFloat()
-                drawCircle(Color.White.copy(alpha = 0.18f), radius = 1.5f, center = Offset(gx, gy))
-              }
-            }
-            VideoEffect.NONE -> {}
+            else -> {}
           }
         }
       }
     }
 
-    // Active Stickers
+    // Active Stickers, Shapes, Characters & Graphic Layers (Directly Selectable & Draggable)
     activeStickers.forEach { st ->
-      Text(
-        text = st.emoji,
-        fontSize = (28 * st.scale).sp,
+      val isSelected = selectedElementType == CanvasElementType.STICKER_LAYER && selectedElementId == st.id
+      val stRawProg = ((playheadMs - st.startMs).toFloat() / (st.endMs - st.startMs).coerceAtLeast(1L)).coerceIn(0f, 1f)
+      val stProg = st.easingCurve.evaluate(stRawProg)
+      val orbitX = if (st.motionPath == "FLOAT_ORBIT") (sin(playheadMs / 350.0) * 8f).toFloat() else 0f
+      val orbitY = if (st.motionPath == "FLOAT_ORBIT") (sin(playheadMs / 260.0) * 6f).toFloat() else 0f
+      val pulseScale = if (st.motionPath == "PULSE_BEAT") (1f + 0.08f * sin(playheadMs / 180.0).toFloat()) else 1f
+
+      var dragPosX by remember(st.id, st.posX) { mutableFloatStateOf(st.posX) }
+      var dragPosY by remember(st.id, st.posY) { mutableFloatStateOf(st.posY) }
+
+      val offsetX = ((dragPosX - 0.5f) * canvasSize.width + orbitX).roundToInt()
+      val offsetY = ((dragPosY - 0.5f) * canvasSize.height + orbitY).roundToInt()
+
+      Box(
         modifier = Modifier
-          .align(Alignment.TopCenter)
-          .padding(top = (st.posY * 100).dp)
-      )
+          .offset { IntOffset(offsetX, offsetY) }
+          .graphicsLayer {
+            scaleX = st.scale * pulseScale * (0.85f + 0.15f * stProg.coerceAtMost(1f))
+            scaleY = st.scale * pulseScale * (0.85f + 0.15f * stProg.coerceAtMost(1f))
+            rotationZ = st.rotationDeg
+            alpha = st.opacity
+          }
+          .clip(RoundedCornerShape(10.dp))
+          .then(
+            if (isSelected) Modifier.border(1.5.dp, MotionLabAccent, RoundedCornerShape(10.dp))
+            else Modifier
+          )
+          .clickable { onSelectElement(CanvasElementType.STICKER_LAYER, st.id) }
+          .pointerInput(st.id, canvasSize) {
+            detectDragGestures(
+              onDragStart = { onSelectElement(CanvasElementType.STICKER_LAYER, st.id) },
+              onDragEnd = { onDragElement(CanvasElementType.STICKER_LAYER, st.id, dragPosX, dragPosY) }
+            ) { change, dragAmount ->
+              change.consume()
+              val w = canvasSize.width.coerceAtLeast(1).toFloat()
+              val h = canvasSize.height.coerceAtLeast(1).toFloat()
+              dragPosX = (dragPosX + dragAmount.x / w).coerceIn(0.06f, 0.94f)
+              dragPosY = (dragPosY + dragAmount.y / h).coerceIn(0.06f, 0.94f)
+            }
+          }
+          .padding(horizontal = 8.dp, vertical = 4.dp)
+      ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+          Text(text = st.emoji, fontSize = 26.sp)
+          if (st.layerCategory != GraphicLayerCategory.SHAPE && st.label.isNotBlank() && isSelected) {
+            Text(
+              text = st.label,
+              color = MotionLabAccent,
+              fontSize = 10.sp,
+              fontWeight = FontWeight.Bold
+            )
+          }
+        }
+      }
     }
 
-    // Active Text Overlays
+    // Active Text Overlays, Kinetic Typography & Lower Thirds (Directly Selectable & Draggable)
     activeTextOverlays.forEach { ov ->
-      val display = if (ov.animation == TextAnimationStyle.TYPEWRITER) {
-        val p = ((playheadMs - ov.startMs).toFloat() / (ov.endMs - ov.startMs).coerceAtLeast(1L)).coerceIn(0f, 1f)
-        ov.text.take((ov.text.length * p).toInt().coerceAtLeast(1))
-      } else ov.text
+      val isSelected = selectedElementType == CanvasElementType.TEXT_OVERLAY && selectedElementId == ov.id
+      val rawP = ((playheadMs - ov.startMs).toFloat() / (ov.endMs - ov.startMs).coerceAtLeast(1L)).coerceIn(0f, 1f)
+      val p = ov.easingCurve.evaluate(rawP)
+
+      val display = when {
+        ov.granularity == TextGranularity.WORD_BY_WORD -> {
+          val words = ov.text.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+          if (words.isEmpty()) ov.text
+          else {
+            val count = ((words.size * (rawP * 1.4f).coerceIn(0f, 1f)).toInt()).coerceIn(1, words.size)
+            words.take(count).joinToString(" ")
+          }
+        }
+        ov.granularity == TextGranularity.CHAR_BY_CHAR || ov.animation == TextAnimationStyle.TYPEWRITER -> {
+          ov.text.take((ov.text.length * (rawP * 1.25f).coerceIn(0f, 1f)).toInt().coerceAtLeast(1))
+        }
+        else -> ov.text
+      }
 
       val parsedColor = remember(ov.colorHex) {
         try { Color(android.graphics.Color.parseColor(ov.colorHex)) } catch (_: Exception) { Color.White }
       }
-
-      val align = when {
-        ov.alignmentY < 0.4f -> Alignment.TopCenter
-        ov.alignmentY > 0.65f -> Alignment.BottomCenter
-        else -> Alignment.Center
+      val parsedBg = remember(ov.backgroundHex) {
+        try { Color(android.graphics.Color.parseColor(ov.backgroundHex)) } catch (_: Exception) { Color.Black.copy(alpha = 0.52f) }
       }
+
+      var dragAlignX by remember(ov.id, ov.posX) { mutableFloatStateOf(ov.posX) }
+      var dragAlignY by remember(ov.id, ov.alignmentY) { mutableFloatStateOf(ov.alignmentY) }
+
+      val offsetX = ((dragAlignX - 0.5f) * canvasSize.width).roundToInt()
+      val offsetY = ((dragAlignY - 0.5f) * canvasSize.height).roundToInt()
 
       Surface(
         shape = RoundedCornerShape(10.dp),
-        color = Color.Black.copy(alpha = 0.48f),
+        color = parsedBg,
         modifier = Modifier
-          .align(align)
-          .padding(horizontal = 16.dp, vertical = if (align == Alignment.BottomCenter) 48.dp else 28.dp)
+          .offset { IntOffset(offsetX, offsetY) }
+          .graphicsLayer {
+            val entranceScale = if (ov.animation == TextAnimationStyle.POP_BOUNCE && rawP < 0.25f) {
+              0.75f + 0.25f * p
+            } else 1f
+            scaleX = ov.scale * entranceScale
+            scaleY = ov.scale * entranceScale
+            rotationZ = ov.rotationDeg
+            alpha = ov.opacity
+          }
+          .then(
+            if (isSelected) Modifier.border(1.5.dp, MotionLabAccent, RoundedCornerShape(10.dp))
+            else Modifier
+          )
+          .clickable { onSelectElement(CanvasElementType.TEXT_OVERLAY, ov.id) }
+          .pointerInput(ov.id, canvasSize) {
+            detectDragGestures(
+              onDragStart = { onSelectElement(CanvasElementType.TEXT_OVERLAY, ov.id) },
+              onDragEnd = { onDragElement(CanvasElementType.TEXT_OVERLAY, ov.id, dragAlignX, dragAlignY) }
+            ) { change, dragAmount ->
+              change.consume()
+              val w = canvasSize.width.coerceAtLeast(1).toFloat()
+              val h = canvasSize.height.coerceAtLeast(1).toFloat()
+              dragAlignX = (dragAlignX + dragAmount.x / w).coerceIn(0.08f, 0.92f)
+              dragAlignY = (dragAlignY + dragAmount.y / h).coerceIn(0.08f, 0.92f)
+            }
+          }
       ) {
         Text(
           text = display,
           color = parsedColor,
-          fontSize = ov.fontSizeSp.coerceIn(14, 30).sp,
+          fontSize = ov.fontSizeSp.coerceIn(12, 34).sp,
           fontWeight = if (ov.isBold) FontWeight.ExtraBold else FontWeight.Medium,
           textAlign = TextAlign.Center,
           modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
@@ -358,12 +494,18 @@ fun VideoPreviewBox(
 
     // Active SRT Subtitle Bar
     if (activeSubtitle != null && activeSubtitle.text.isNotBlank()) {
+      val subSelected = selectedElementType == CanvasElementType.SUBTITLE && selectedElementId == activeSubtitle.id
       Surface(
         shape = RoundedCornerShape(8.dp),
         color = Color.Black.copy(alpha = 0.78f),
         modifier = Modifier
           .align(Alignment.BottomCenter)
           .padding(horizontal = 14.dp, vertical = 34.dp)
+          .then(
+            if (subSelected) Modifier.border(1.dp, MotionLabAccent, RoundedCornerShape(8.dp))
+            else Modifier
+          )
+          .clickable { onSelectElement(CanvasElementType.SUBTITLE, activeSubtitle.id) }
       ) {
         Text(
           text = activeSubtitle.text,
@@ -393,6 +535,23 @@ fun VideoPreviewBox(
           modifier = Modifier.size(32.dp)
         )
       }
+    }
+
+    // Top-left Selected Element Badge
+    Surface(
+      shape = RoundedCornerShape(20.dp),
+      color = Color.Black.copy(alpha = 0.68f),
+      modifier = Modifier
+        .align(Alignment.TopStart)
+        .padding(10.dp)
+    ) {
+      Text(
+        text = "Selected: ${selectedElementType.displayName}",
+        color = MotionLabAccent,
+        fontSize = 10.sp,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+      )
     }
 
     // Top-right Resolution Pill
@@ -483,13 +642,57 @@ private fun buildComposeColorFilter(clip: VideoClip): ColorFilter {
   }
   cm.timesAssign(filterMat)
 
-  val c = clip.contrast.coerceIn(0.4f, 1.8f)
-  val b = (clip.brightness - 1.0f) * 100f
+  val lutMat = when (clip.lutPreset) {
+    ColorLutPreset.TEAL_ORANGE_CINEMA -> ColorMatrix(floatArrayOf(
+      1.08f, 0f, 0f, 0f, 6f,
+      0f, 1.02f, 0f, 0f, 2f,
+      0f, 0.06f, 1.12f, 0f, 8f,
+      0f, 0f, 0f, 1f, 0f
+    ))
+    ColorLutPreset.KODAK_2383_WARM -> ColorMatrix(floatArrayOf(
+      1.10f, 0.02f, 0f, 0f, 8f,
+      0f, 1.05f, 0f, 0f, 4f,
+      0f, 0f, 0.94f, 0f, -4f,
+      0f, 0f, 0f, 1f, 0f
+    ))
+    ColorLutPreset.MOODY_DESATURATED -> ColorMatrix(floatArrayOf(
+      0.90f, 0f, 0f, 0f, -6f,
+      0f, 0.95f, 0.04f, 0f, -2f,
+      0f, 0.04f, 1.02f, 0f, 4f,
+      0f, 0f, 0f, 1f, 0f
+    ))
+    ColorLutPreset.VINTAGE_16MM -> ColorMatrix(floatArrayOf(
+      1.16f, 0.04f, 0f, 0f, 14f,
+      0f, 1.06f, 0f, 0f, 6f,
+      0f, 0f, 0.84f, 0f, -10f,
+      0f, 0f, 0f, 1f, 0f
+    ))
+    ColorLutPreset.DOCUMENTARY_CLEAN -> ColorMatrix(floatArrayOf(
+      1.10f, 0f, 0f, 0f, -4f,
+      0f, 1.10f, 0f, 0f, -4f,
+      0f, 0f, 1.12f, 0f, -2f,
+      0f, 0f, 0f, 1f, 0f
+    ))
+    ColorLutPreset.CYBER_NEON_NIGHT -> ColorMatrix(floatArrayOf(
+      1.12f, 0f, 0.1f, 0f, 8f,
+      0f, 0.96f, 0.12f, 0f, 0f,
+      0.08f, 0.12f, 1.25f, 0f, 14f,
+      0f, 0f, 0f, 1f, 0f
+    ))
+    ColorLutPreset.NONE -> ColorMatrix()
+  }
+  cm.timesAssign(lutMat)
+
+  val c = (clip.contrast * (1f + (clip.highlights - clip.shadows) * 0.18f)).coerceIn(0.4f, 1.8f)
+  val b = (clip.brightness - 1.0f) * 100f + (clip.highlights + clip.shadows) * 28f
   val t = (-0.5f * c + 0.5f) * 255f + b
+  val tempShift = clip.temperature * 22f
+  val tintShift = clip.tint * 18f
+
   cm.timesAssign(ColorMatrix(floatArrayOf(
-    c, 0f, 0f, 0f, t,
-    0f, c, 0f, 0f, t,
-    0f, 0f, c, 0f, t,
+    c, 0f, 0f, 0f, t + tempShift,
+    0f, c, 0f, 0f, t + tintShift,
+    0f, 0f, c, 0f, t - tempShift,
     0f, 0f, 0f, 1f, 0f
   )))
   return ColorFilter.colorMatrix(cm)
